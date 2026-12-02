@@ -1,6 +1,6 @@
 """One airfoil structure for every parameterization (numfoil.geometry.airfoil).
 
-Every parameterization (B-spline, Kulfan/CST, Bezier, PARSEC) keeps the
+Every parameterization (B-spline, CST, Kulfan, Bezier, PARSEC) keeps the
 normalized data B-spline as ``surface_curve`` and shares the geometry of
 ``AirfoilBase``; only the fit and the parameter constructors differ.
 """
@@ -14,16 +14,17 @@ import torch
 from numfoil.geometry.airfoil import (
     BezierAirfoil,
     BsplineAirfoil,
+    CSTAirfoil,
     KulfanAirfoil,
     PARSECAirfoil,
 )
-from numfoil.geometry.spline import Bezier, BSpline2D, PARSECCurve
+from numfoil.geometry.spline import Bezier, BSpline2D, CSTCurve, KulfanModifiedCST, PARSECCurve
 from numfoil.torch.airfoil import TorchPARSECAirfoil
 from numfoil.util import cosine_spacing
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
 X = cosine_spacing(0, 1, 100)
-PARAMETERIZATIONS = [BsplineAirfoil, KulfanAirfoil, BezierAirfoil, PARSECAirfoil]
+PARAMETERIZATIONS = [BsplineAirfoil, CSTAirfoil, KulfanAirfoil, BezierAirfoil, PARSECAirfoil]
 FILES = {"naca2412": 0.12, "naca0018": 0.18}  # name: maximum thickness
 PARSEC_PARAMS = dict(
     r_le=0.0155, x_z_u=0.30, y_z_u=0.065, k_z_u=-0.45, x_z_l=0.35, y_z_l=-0.045, k_z_l=0.6,
@@ -97,7 +98,7 @@ def test_shared_geometry_is_consistent(airfoils, cls, name):
     assert airfoil.points.shape == (199, 2)
 
 
-@pytest.mark.parametrize("cls", [KulfanAirfoil, PARSECAirfoil])
+@pytest.mark.parametrize("cls", [CSTAirfoil, KulfanAirfoil, PARSECAirfoil])
 @pytest.mark.parametrize("name", FILES)
 def test_leading_edge_radius_of_explicit_curves(airfoils, cls, name):
     """NACA 4-digit: r_le = 1.1019 t^2."""
@@ -108,6 +109,50 @@ def test_explicit_surface_ordinates_are_the_curves_themselves(airfoils):
     airfoil = airfoils[(KulfanAirfoil, "naca2412")]
     assert airfoil.upper_surface_at is airfoil.upper_surface
     np.testing.assert_allclose(airfoil.upper_surface_at(X), airfoil.upper_surface.evaluate_at(X)[:, 1])
+
+
+def test_kulfan_airfoil_is_a_cst_airfoil_with_a_leading_edge_modification():
+    upper, lower = np.array([0.2, 0.25, 0.2, 0.18]), np.array([-0.15, -0.1, -0.05, 0.0])
+    cst = CSTAirfoil.from_cst_params(upper, lower, t_te=0.004)
+    kulfan = KulfanAirfoil.from_cst_params(upper, lower, t_te=0.004)
+    assert issubclass(KulfanAirfoil, CSTAirfoil)
+    assert kulfan.upper_surface.leading_edge_weight == 0.0
+    np.testing.assert_allclose(kulfan.points, cst.points, atol=1e-15)
+    modified = KulfanAirfoil.from_kulfan_params(upper, lower, w_le=0.1, t_te=0.004)
+    assert np.abs(modified.points - cst.points).max() > 1e-3
+
+
+def test_cst_parameter_round_trip():
+    airfoil = CSTAirfoil.from_cst_params([0.2, 0.25, 0.2], [-0.15, -0.1, -0.05], t_te=0.003)
+    np.testing.assert_allclose(airfoil.parameters, [0.2, 0.25, 0.2, -0.15, -0.1, -0.05, 0.003])
+    np.testing.assert_array_equal(CSTAirfoil.from_tensor(airfoil.parameters).points, airfoil.points)
+    assert airfoil.upper_surface_at(np.array([1.0]))[0] == pytest.approx(0.0015)
+
+
+@pytest.mark.parametrize("trailing_edge_solution", ["data", "fit"])
+def test_cst_fit_recovers_a_cst_airfoil_with_a_blunt_trailing_edge(trailing_edge_solution):
+    reference = CSTAirfoil.from_cst_params([0.2, 0.25, 0.2, 0.18, 0.2], [-0.15, -0.1, -0.05, 0.0, 0.05], t_te=0.004)
+    upper = reference.upper_surface.evaluate_at(X)
+    lower = reference.lower_surface.evaluate_at(X)
+    airfoil = CSTAirfoil.fit(upper, lower, n_coefficients=5, trailing_edge_solution=trailing_edge_solution)
+    np.testing.assert_allclose(airfoil.parameters, reference.parameters, atol=1e-10)
+    assert type(airfoil.upper_surface) is CSTCurve
+
+
+def test_cst_curve_trailing_edge_term():
+    """y = C S + x dy_te; for a Kulfan curve dy_te = +-t_te/2 with the
+    leading-edge modification on top."""
+    x = np.linspace(0.01, 0.99, 50)
+    closed = CSTCurve([0.2, 0.3, 0.25], trailing_edge_offset=0.0)
+    open_ = CSTCurve([0.2, 0.3, 0.25], trailing_edge_offset=0.002)
+    np.testing.assert_allclose(open_.ordinate_at(x), closed.ordinate_at(x) + 0.002 * x)
+    np.testing.assert_allclose(open_.first_deriv_at(x), closed.first_deriv_at(x) + 0.002)
+    np.testing.assert_allclose(open_.second_deriv_at(x), closed.second_deriv_at(x))
+    assert open_.ordinate_at(1.0)[0] == pytest.approx(0.002)
+    lower = KulfanModifiedCST([-0.2, -0.1, 0.0], leading_edge_weight=0.1, trailing_edge_thickness=0.004, surface_type="lower")
+    assert lower.trailing_edge_offset == pytest.approx(-0.002)
+    base = CSTCurve([-0.2, -0.1, 0.0])
+    np.testing.assert_allclose(lower.ordinate_at(x), base.ordinate_at(x) + 0.1 * x * (1 - x) ** 2.5 - 0.002 * x)
 
 
 def test_negative_trailing_edge_wedge_has_negative_wedge_angle():

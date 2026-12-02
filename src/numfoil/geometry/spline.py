@@ -945,16 +945,19 @@ class CSTCurve(ExplicitCurve):
 
     This class models a one-dimensional surface ordinate function y(x) on the
     normalized chord interval x in [0, 1]. Stores one coefficient vector per
-    instance.
+    instance. The last term is Kulfan's trailing-edge term: it opens the
+    trailing edge to y(1) = Delta y_te (e.g. +-t_te/2 for the upper and lower
+    surface of an airfoil, `CSTAirfoil`). It is 0 by default, e.g. for the
+    camber and thickness curves of `decompose`.
 
     Math:
-        :math:`y(x) = C(x) * S(x)` :math:`C(x) = x^{n1} (1 - x)^{n2}`
+        :math:`y(x) = C(x) * S(x) + x * \Delta y_{te}` :math:`C(x) = x^{n1} (1 - x)^{n2}`
         :math:`S(x) = \sum_{k=0}^{n} a_k * \binom{n}{k} * x^k * (1 - x)^{n-k}`
 
     Args:
         coefficients (np.ndarray): Bernstein weights a_k with shape [K]. n1
         (float): Leading-edge class exponent. n2 (float): Trailing-edge class
-        exponent.
+        exponent. trailing_edge_offset (float): Ordinate Delta y_te at x = 1.
     """
 
     def __init__(
@@ -962,6 +965,7 @@ class CSTCurve(ExplicitCurve):
         coefficients: np.ndarray,
         n1: float = 0.5,
         n2: float = 1.0,
+        trailing_edge_offset: float = 0.0,
     ):
         """Initialize a single-curve CST model.
 
@@ -976,6 +980,8 @@ class CSTCurve(ExplicitCurve):
             coefficients (np.ndarray): CST coefficients with shape [K].
             n1 (float): Leading-edge class exponent in C(x).
             n2 (float): Trailing-edge class exponent in C(x).
+            trailing_edge_offset (float): Ordinate at the trailing edge,
+                Delta y_te = y(1). Defaults to 0 (closed).
 
         Returns:
             None: Attributes are stored on the instance.
@@ -987,8 +993,24 @@ class CSTCurve(ExplicitCurve):
         self.n1 = float(n1)
         self.n2 = float(n2)
         self.coefficients = coeffs
+        self._trailing_edge_offset = float(trailing_edge_offset)
         self.k_vec = np.arange(self.n_coefficients, dtype=float)
         self.eps = np.finfo(float).eps
+
+    @property
+    def trailing_edge_offset(self) -> float:
+        """Return the ordinate of the curve at the trailing edge.
+
+        Math:
+            Delta y_te = y(1)
+
+        Args:
+            None.
+
+        Returns:
+            float: Trailing-edge ordinate Delta y_te.
+        """
+        return self._trailing_edge_offset
 
     @property
     def n_coefficients(self) -> int:
@@ -1176,7 +1198,7 @@ class CSTCurve(ExplicitCurve):
         preserving the shared `evaluate_at` curve interface.
 
         Math:
-            y(x) = C(x) * S(x)
+            y(x) = C(x) * S(x) + x * Delta y_te
 
         Args:
             x (np.ndarray | float): Chordwise location(s) in [0, 1].
@@ -1185,7 +1207,7 @@ class CSTCurve(ExplicitCurve):
             np.ndarray: Ordinate values with shape [N].
         """
         x_vec = self._prepare_input(x)
-        return self.class_function(x_vec) * self.shape_function(x_vec)
+        return self.class_function(x_vec) * self.shape_function(x_vec) + x_vec * self.trailing_edge_offset
 
     @classmethod
     def fit(
@@ -1367,7 +1389,7 @@ class CSTCurve(ExplicitCurve):
         """Evaluate dy/dx for the CST curve.
 
         Math:
-            y'(x) = C'(x)S(x) + C(x)S'(x)
+            y'(x) = C'(x)S(x) + C(x)S'(x) + Delta y_te
 
         Args:
             x (float | np.ndarray): Chordwise location(s).
@@ -1379,6 +1401,7 @@ class CSTCurve(ExplicitCurve):
         return (
             self.class_first_derivative(x) * self.shape_function(x)
             + self.class_function(x) * self.shape_first_derivative(x)
+            + self.trailing_edge_offset
         )
 
     def second_deriv_at(self, x: float | np.ndarray) -> np.ndarray:
@@ -1417,8 +1440,9 @@ class CSTCurve(ExplicitCurve):
 class KulfanModifiedCST(CSTCurve):
     """Represent a single Kulfan-modified CST curve.
 
-    This class extends `CSTCurve` with the standard Kulfan leading-edge and
-    trailing-edge modifiers used for practical airfoil parameterization.
+    This class extends `CSTCurve` with Kulfan's leading-edge modification
+    and writes its trailing-edge term as a thickness and a surface side:
+    Delta y_te = s_te * t_te / 2 (`trailing_edge_offset`).
 
     Math:
         y_mod(x) = y_base(x)
@@ -1531,6 +1555,21 @@ class KulfanModifiedCST(CSTCurve):
         return 1.0 if self.surface_type == "upper" else -1.0
 
     @property
+    def trailing_edge_offset(self) -> float:
+        """Return the ordinate of the curve at the trailing edge.
+
+        Math:
+            Delta y_te = s_te * t_te / 2
+
+        Args:
+            None.
+
+        Returns:
+            float: Trailing-edge ordinate Delta y_te.
+        """
+        return self.te_sign * self.trailing_edge_thickness / 2.0
+
+    @property
     def parameters(self) -> np.ndarray:
         """Return Kulfan parameters as one vector.
 
@@ -1590,7 +1629,7 @@ class KulfanModifiedCST(CSTCurve):
         """Evaluate modified Kulfan-CST ordinate values y_mod(x).
 
         Math:
-            y_mod = y_base + delta_le + delta_te
+            y_mod = y_cst + delta_le,  y_cst = C S + delta_te (`CSTCurve`)
 
         Args:
             x (np.ndarray | float): Chordwise location(s) in [0, 1].
@@ -1599,11 +1638,7 @@ class KulfanModifiedCST(CSTCurve):
             np.ndarray: Modified ordinate values with shape [N].
         """
         x_vec = self._prepare_input(x)
-        return (
-            self.class_function(x_vec) * self.shape_function(x_vec)
-            + self.leading_edge_mod(x_vec)
-            + self.trailing_edge_mod(x_vec)
-        )
+        return super().ordinate_at(x_vec) + self.leading_edge_mod(x_vec)
 
     def leading_edge_mod_first_derivative(self, x: np.ndarray | float) -> np.ndarray:
         """Evaluate d(delta_le)/dx.
@@ -1694,7 +1729,7 @@ class KulfanModifiedCST(CSTCurve):
         """Evaluate first derivative of the modified curve.
 
         Math:
-            y'_mod = y'_base + delta'_le + delta'_te
+            y'_mod = y'_cst + delta'_le,  y'_cst includes delta'_te (`CSTCurve`)
 
         Args:
             x (np.ndarray | float): Chordwise location(s).
@@ -1703,11 +1738,7 @@ class KulfanModifiedCST(CSTCurve):
             np.ndarray: First derivative values with shape [N].
         """
         x_vec = self._prepare_input(x)
-        return (
-            super().first_deriv_at(x_vec)
-            + self.leading_edge_mod_first_derivative(x_vec)
-            + self.trailing_edge_mod_first_derivative(x_vec)
-        )
+        return super().first_deriv_at(x_vec) + self.leading_edge_mod_first_derivative(x_vec)
 
     def second_deriv_at(self, x: np.ndarray | float) -> np.ndarray:
         """Evaluate second derivative of the modified curve.

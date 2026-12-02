@@ -1285,12 +1285,417 @@ class BezierAirfoil(AirfoilBase):
         ]).view(Point2D)
 
 
-class KulfanAirfoil(AirfoilBase):
-    """Represent one Kulfan/CST airfoil with NumPy-only curve models.
+class CSTAirfoil(AirfoilBase):
+    """Represent one Class-Shape Transformation (CST) airfoil (Kulfan, 2008).
 
-    This class is the single-airfoil (non-batched) counterpart to the torch
-    implementation and stores one upper and one lower `KulfanModifiedCST`
-    surface that share the LE/TE modifiers.
+    Each surface is a `CSTCurve`: the class function C(x) = x^n1 (1-x)^n2
+    times a Bernstein polynomial of degree K - 1 (the shape function), plus
+    the trailing-edge term, which opens the trailing edge to a thickness t_te
+    shared by both surfaces. `KulfanAirfoil` adds Kulfan's leading-edge
+    modification to this.
+
+    Math:
+        y_u(x) = C(x) S_u(x) + t_te * x / 2
+        y_l(x) = C(x) S_l(x) - t_te * x / 2
+        S(x) = sum_{k=0}^{K-1} a_k binom(K-1, k) x^k (1-x)^{K-1-k}
+
+    Parameter layout:
+        [upper_coeffs | lower_coeffs | te_thickness]
+
+    The geometry (surface ordinates, thickness, crests, edges, points) is
+    shared with the other parameterizations in `AirfoilBase`; this class adds
+    the CST fit, the parameter-based constructors and evaluation helpers.
+
+    Args:
+        upper_surface (CSTCurve): Upper CST curve (a_0 > 0).
+        lower_surface (CSTCurve): Lower CST curve (a_0 < 0).
+        surface_curve (BSpline2D, optional): Normalized B-spline through the
+            airfoil data, when the airfoil was fitted to data.
+        name (str): Short airfoil label.
+        description (str): Optional long description.
+
+    Attributes:
+        upper_surface (CSTCurve): Upper surface curve object.
+        lower_surface (CSTCurve): Lower surface curve object.
+        surface_curve (BSpline2D | None): B-spline through the airfoil data.
+        name (str): Short airfoil label.
+        description (str): Optional long description.
+        full_name (str): Full airfoil name, typically from description or name.
+        data_points (np.ndarray | None):
+            Optional array of raw data points used for fitting.
+    """
+
+    def __init__(
+        self,
+        upper_surface: CSTCurve,
+        lower_surface: CSTCurve,
+        surface_curve: Optional[BSpline2D] = None,
+        name: str = "",
+        description: str = "",
+    ):
+        """Initialize a single CST airfoil object.
+
+        The constructor only accepts fully formed upper/lower surface objects
+        and validates consistency of shared parameters.
+
+        Args:
+            upper_surface (CSTCurve): Upper surface model.
+            lower_surface (CSTCurve): Lower surface model.
+            surface_curve (BSpline2D, optional): Normalized B-spline through
+                the airfoil data. Defaults to None.
+            name (str): Airfoil short name.
+            description (str): Optional textual description.
+
+        Returns:
+            None: Attributes are stored on the instance.
+        """
+        super().__init__(
+            upper_surface, lower_surface, surface_curve=surface_curve, name=name, description=description,
+        )
+        self.full_name = self.description or name
+
+        self.eps = max(self._upper_surface.eps, self._lower_surface.eps)
+        self._validate_curves()
+
+    def _validate_curves(self) -> None:
+        """Validate upper/lower surface compatibility for one airfoil.
+
+        Math:
+            K_u = K_l,  n1_u = n1_l,  n2_u = n2_l,
+            a_0,u > 0 > a_0,l,
+            Delta y_te,u = -Delta y_te,l >= 0  (shared thickness t_te)
+
+        Args:
+            None.
+
+        Returns:
+            None: Raises on incompatibility.
+        """
+        if self._upper_surface.n_coefficients != self._lower_surface.n_coefficients:
+            raise ValueError("Upper and lower surfaces must use the same number of coefficients")
+        if not self._upper_surface.n1 == self._lower_surface.n1:
+            raise ValueError("Upper and lower surfaces must share n1 exponent")
+        if not self._upper_surface.n2 == self._lower_surface.n2:
+            raise ValueError("Upper and lower surfaces must share n2 exponent")
+        if not self._upper_surface.coefficients[0] > 0.0 > self._lower_surface.coefficients[0]:
+            raise ValueError("upper_surface needs a_0 > 0 and lower_surface a_0 < 0")
+        upper_offset = self._upper_surface.trailing_edge_offset
+        lower_offset = self._lower_surface.trailing_edge_offset
+        if upper_offset < 0.0 or not np.isclose(upper_offset, -lower_offset, rtol=1e-8, atol=1e-10):
+            raise ValueError("Upper/lower surfaces must share the trailing-edge thickness (offsets +-t_te/2)")
+
+    @classmethod
+    def from_tensor(
+        cls,
+        parameters: np.ndarray,
+        name: str = "",
+        description: str = "",
+        n1: float = 0.5,
+        n2: float = 1.0,
+    ) -> "CSTAirfoil":
+        """Build an airfoil from a flattened CST parameter vector.
+
+        Math:
+            len(p) = 2K + 1
+            p = [a_u(0..K-1), a_l(0..K-1), t_te]
+
+        Args:
+            parameters (np.ndarray): Flat vector of shape [2K + 1].
+            name (str): Airfoil short name.
+            description (str): Optional textual description.
+            n1 (float): Leading-edge class exponent.
+            n2 (float): Trailing-edge class exponent.
+
+        Returns:
+            CSTAirfoil: Instantiated single-airfoil object.
+        """
+        params = np.asarray(parameters, dtype=float).reshape(-1)
+        if params.size < 3 or params.size % 2 != 1:
+            raise ValueError("Parameter length must be odd: 2*n_coeff + 1")
+        n_coeffs = (params.size - 1) // 2
+        return cls.from_cst_params(
+            upper_coeffs=params[:n_coeffs],
+            lower_coeffs=params[n_coeffs:-1],
+            t_te=float(params[-1]),
+            n1=n1,
+            n2=n2,
+            name=name,
+            description=description,
+        )
+
+    @classmethod
+    def from_cst_params(
+        cls,
+        upper_coeffs: np.ndarray,
+        lower_coeffs: np.ndarray,
+        t_te: float = 0.0,
+        n1: float = 0.5,
+        n2: float = 1.0,
+        name: str = "",
+        description: str = "",
+    ) -> "CSTAirfoil":
+        """Build an airfoil from explicit upper/lower CST parameters.
+        This is the more verbose, keyword-argument version of `from_tensor`.
+
+        Math:
+            Delta y_te,u = +t_te / 2,  Delta y_te,l = -t_te / 2
+
+        Args:
+            upper_coeffs (np.ndarray): Upper CST coefficients [K].
+            lower_coeffs (np.ndarray): Lower CST coefficients [K].
+            t_te (float): Trailing-edge thickness (>= 0).
+            n1 (float): Leading-edge class exponent.
+            n2 (float): Trailing-edge class exponent.
+            name (str): Airfoil short name.
+            description (str): Optional textual description.
+
+        Returns:
+            CSTAirfoil: Instantiated airfoil object.
+        """
+        return cls(
+            upper_surface=CSTCurve(upper_coeffs, n1=n1, n2=n2, trailing_edge_offset=t_te / 2.0),
+            lower_surface=CSTCurve(lower_coeffs, n1=n1, n2=n2, trailing_edge_offset=-t_te / 2.0),
+            name=name,
+            description=description,
+        )
+
+    @classmethod
+    def fit(
+        cls,
+        upper_points: np.ndarray,
+        lower_points: np.ndarray,
+        n_coefficients: int = 8,
+        *,
+        trailing_edge_solution: Literal["fit", "data"] = "data",
+        n1: float = 0.5,
+        n2: float = 1.0,
+        name: str = "",
+        description: str = "",
+        rcond: Optional[float] = None,
+    ) -> "CSTAirfoil":
+        """Fit the CST coefficients of both surfaces by linear least squares.
+
+        With the class exponents fixed, both surfaces are linear in their
+        coefficients (`CSTCurve.weighted_basis_matrix`). They are solved
+        together because they share the trailing-edge thickness: taken from
+        the last points (``"data"``, as `KulfanAirfoil.fit`) or fitted as one
+        more unknown (``"fit"``). The first coefficients are kept on their own
+        side of the chord (a_0,u >= eps, a_0,l <= -eps).
+
+        Math:
+            [M_u  0 ] [a_u]   [y_u - x_u t_te / 2]
+            [ 0  M_l] [a_l] = [y_l + x_l t_te / 2]     ("data")
+            t_te = max(y_u(1) - y_l(1), 0)
+
+        Args:
+            upper_points (np.ndarray): Upper points [N_u, 2], leading edge to
+                trailing edge.
+            lower_points (np.ndarray): Lower points [N_l, 2], same direction.
+            n_coefficients (int): Number of coefficients K per side.
+            trailing_edge_solution (Literal["fit", "data"]): TE strategy.
+            n1 (float): Leading-edge class exponent.
+            n2 (float): Trailing-edge class exponent.
+            name (str): Airfoil short name.
+            description (str): Optional textual description.
+            rcond (Optional[float]): Least-squares cutoff.
+
+        Returns:
+            CSTAirfoil: Fitted airfoil object.
+        """
+        upper_points = np.asarray(upper_points, dtype=float)
+        lower_points = np.asarray(lower_points, dtype=float)
+        if upper_points.ndim != 2 or upper_points.shape[1] != 2:
+            raise ValueError("upper_points must have shape [N, 2]")
+        if lower_points.ndim != 2 or lower_points.shape[1] != 2:
+            raise ValueError("lower_points must have shape [N, 2]")
+        if trailing_edge_solution not in ("fit", "data"):
+            raise ValueError("trailing_edge_solution must be 'fit' or 'data'")
+
+        basis = CSTCurve(np.ones(n_coefficients), n1=n1, n2=n2)
+        M_upper = basis.weighted_basis_matrix(upper_points[:, 0])
+        M_lower = basis.weighted_basis_matrix(lower_points[:, 0])
+        M = np.block([
+            [M_upper, np.zeros_like(M_upper)],
+            [np.zeros_like(M_lower), M_lower],
+        ])
+        y = np.concatenate([upper_points[:, 1], lower_points[:, 1]])
+        te_column = np.concatenate([upper_points[:, 0], -lower_points[:, 0]]) / 2.0
+        if trailing_edge_solution == "data":
+            te_thickness = max(float(upper_points[-1, 1] - lower_points[-1, 1]), 0.0)
+            solution = np.linalg.lstsq(M, y - te_column * te_thickness, rcond=rcond)[0]
+        else:
+            solution = np.linalg.lstsq(np.column_stack([M, te_column]), y, rcond=rcond)[0]
+            te_thickness = max(float(solution[-1]), 0.0)
+
+        eps = np.finfo(float).eps
+        upper_coeffs = solution[:n_coefficients]
+        lower_coeffs = solution[n_coefficients:2 * n_coefficients]
+        upper_coeffs[0] = max(upper_coeffs[0], eps)
+        lower_coeffs[0] = min(lower_coeffs[0], -eps)
+        airfoil = cls.from_cst_params(
+            upper_coeffs, lower_coeffs, t_te=te_thickness, n1=n1, n2=n2, name=name, description=description,
+        )
+        airfoil.data_points = np.vstack([upper_points[::-1], lower_points[1:]])
+        return airfoil
+
+    @property
+    def parameters(self) -> np.ndarray:
+        """Return flattened CST parameter vector for this airfoil.
+
+        Math:
+            p = [a_u, a_l, t_te],  t_te = 2 Delta y_te,u
+
+        Args:
+            None.
+
+        Returns:
+            np.ndarray: Flat parameter vector with shape [2K + 1].
+        """
+        return np.concatenate([
+            self.upper_surface.coefficients,
+            self.lower_surface.coefficients,
+            [2.0 * self.upper_surface.trailing_edge_offset],
+        ])
+
+    params = parameters
+
+    @property
+    def batch_size(self) -> int:
+        """Return pseudo-batch size for API compatibility.
+
+        This NumPy class represents one airfoil only.
+
+        Math:
+            B = 1
+
+        Args:
+            None.
+
+        Returns:
+            int: Always 1.
+        """
+        return 1
+
+    @property
+    def is_batched(self) -> bool:
+        """Indicate whether multiple airfoils are represented.
+
+        Math:
+            is_batched = (B > 1)
+
+        Args:
+            None.
+
+        Returns:
+            bool: Always False for this class.
+        """
+        return False
+
+    def __len__(self) -> int:
+        """Return number of represented airfoils.
+
+        Math:
+            len(self) = 1
+
+        Args:
+            None.
+
+        Returns:
+            int: Always 1.
+        """
+        return 1
+
+    def evaluate_at(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Evaluate upper and lower ordinates at chord locations x.
+
+        This follows the geometry-module convention of exposing an explicit
+        `evaluate_at` method rather than a torch-style `forward` entry point.
+
+        Math:
+            y_u = upper_surface.evaluate_at(x)[:, 1]
+            y_l = lower_surface.evaluate_at(x)[:, 1]
+
+        Args:
+            x (np.ndarray): Chordwise locations in [0, 1], shape [N].
+
+        Returns:
+            Tuple[np.ndarray, np.ndarray]: (y_upper, y_lower), each shape [N].
+        """
+        x = ensure_1d_vector(x)
+        if np.any((x < 0.0) | (x > 1.0)):
+            raise ValueError("x must be in [0, 1]")
+        y_upper = self.upper_surface.evaluate_at(x)[:, 1]
+        y_lower = self.lower_surface.evaluate_at(x)[:, 1]
+        return y_upper, y_lower
+
+    def coordinates_at(self, x: np.ndarray, dtype=np.float64) -> np.ndarray:
+        """Return Selig-format coordinates sampled at x locations.
+
+        The order is TE->LE on the upper side and LE->TE on the lower side,
+        excluding duplicate leading-edge point.
+
+        Math:
+            P = [ (x, y_u)[::-1], (x, y_l)[1:] ]
+
+        Args:
+            x (np.ndarray): Chordwise locations in [0, 1], shape [N].
+            dtype (np.dtype): Output floating dtype.
+
+        Returns:
+            np.ndarray: Coordinates with shape [2N-1, 2].
+        """
+        x = ensure_1d_vector(x)
+        y_upper, y_lower = self.evaluate_at(x)
+        return np.vstack(
+            [
+                np.column_stack([x, y_upper])[::-1],
+                np.column_stack([x, y_lower])[1:],
+            ]
+        ).astype(dtype).view(Point2D)
+
+    @property
+    def surface(self) -> CSTAirfoilSurface:
+        """Return compatibility perimeter wrapper around both surfaces.
+
+        Math:
+            surface(u) switches between y_u and y_l via x(u)=|1-2u|
+
+        Args:
+            None.
+
+        Returns:
+            CSTAirfoilSurface: Parametric wrapper object.
+        """
+        return CSTAirfoilSurface(self.upper_surface, self.lower_surface)
+
+    def _validate_thickness(self) -> bool:
+        """Check sampled thickness non-negativity.
+
+        The check uses cosine spacing to emphasize LE/TE resolution.
+
+        Math:
+            valid iff min_x t(x) >= 0 over sampled nodes
+
+        Args:
+            None.
+
+        Returns:
+            bool: True when sampled thickness is non-negative.
+        """
+        beta = np.linspace(0.0, np.pi, 512)
+        x = 0.5 * (1.0 - np.cos(beta))
+        return bool(np.all(self.thickness_at(x) >= 0.0))
+
+
+class KulfanAirfoil(CSTAirfoil):
+    """Represent one Kulfan airfoil: a `CSTAirfoil` with Kulfan's
+    leading-edge modification.
+
+    Both surfaces are `KulfanModifiedCST` curves. They add the leading-edge
+    modification term to the CST surfaces, with one weight w_le shared by
+    both surfaces, and keep the shared trailing-edge thickness of the CST
+    airfoil. This is the single-airfoil (non-batched) counterpart to
+    `TorchKulfanAirfoil`.
 
     Math:
         y_u(x) = y_cst,u(x) + w_le * x * (1-x)^{n+0.5} + t_te * x / 2
@@ -1300,8 +1705,9 @@ class KulfanAirfoil(AirfoilBase):
         [upper_coeffs | lower_coeffs | le_weight | te_thickness]
 
     The geometry (surface ordinates, thickness, crests, edges, points) is
-    shared with the other parameterizations in `AirfoilBase`; this class adds
-    the Kulfan fit and the parameter-based constructors.
+    shared with the other parameterizations in `AirfoilBase`, the
+    construction and evaluation helpers with `CSTAirfoil`; this class adds the
+    Kulfan fit and the parameter-based constructors.
 
     Args:
         upper_surface (KulfanModifiedCST): Upper Kulfan-modified CST curve.
@@ -1330,42 +1736,6 @@ class KulfanAirfoil(AirfoilBase):
         from_kulfan_params: Class method to build from Kulfan parameters.
         ...
     """
-
-    def __init__(
-        self,
-        upper_surface: KulfanModifiedCST,
-        lower_surface: KulfanModifiedCST,
-        surface_curve: Optional[BSpline2D] = None,
-        name: str = "",
-        description: str = "",
-    ):
-        """Initialize a single Kulfan airfoil object.
-
-        The constructor only accepts fully formed upper/lower surface objects
-        and validates consistency of shared parameters.
-
-        Math:
-            Shared constraints: n1_u = n1_l, n2_u = n2_l,
-            w_le,u = w_le,l, t_te,u = t_te,l
-
-        Args:
-            upper_surface (KulfanModifiedCST): Upper surface model.
-            lower_surface (KulfanModifiedCST): Lower surface model.
-            surface_curve (BSpline2D, optional): Normalized B-spline through
-                the airfoil data. Defaults to None.
-            name (str): Airfoil short name.
-            description (str): Optional textual description.
-
-        Returns:
-            None: Attributes are stored on the instance.
-        """
-        super().__init__(
-            upper_surface, lower_surface, surface_curve=surface_curve, name=name, description=description,
-        )
-        self.full_name = self.description or name
-
-        self.eps = max(self._upper_surface.eps, self._lower_surface.eps)
-        self._validate_curves()
 
     def _validate_curves(self) -> None:
         """Validate upper/lower surface compatibility for one airfoil.
@@ -1463,6 +1833,39 @@ class KulfanAirfoil(AirfoilBase):
             n2=n2,
             name=name,
             description=description,
+        )
+
+    @classmethod
+    def from_cst_params(
+        cls,
+        upper_coeffs: np.ndarray,
+        lower_coeffs: np.ndarray,
+        t_te: float = 0.0,
+        n1: float = 0.5,
+        n2: float = 1.0,
+        name: str = "",
+        description: str = "",
+    ) -> "KulfanAirfoil":
+        """Build the Kulfan airfoil of a CST airfoil: no leading-edge
+        modification (w_le = 0), see `CSTAirfoil.from_cst_params`.
+
+        Math:
+            w_le = 0
+
+        Args:
+            upper_coeffs (np.ndarray): Upper CST coefficients [K].
+            lower_coeffs (np.ndarray): Lower CST coefficients [K].
+            t_te (float): Trailing-edge thickness.
+            n1 (float): Leading-edge class exponent.
+            n2 (float): Trailing-edge class exponent.
+            name (str): Airfoil short name.
+            description (str): Optional textual description.
+
+        Returns:
+            KulfanAirfoil: Instantiated airfoil object.
+        """
+        return cls.from_kulfan_params(
+            upper_coeffs, lower_coeffs, w_le=0.0, t_te=t_te, n1=n1, n2=n2, name=name, description=description,
         )
 
     @classmethod
@@ -1808,133 +2211,6 @@ class KulfanAirfoil(AirfoilBase):
 
     params = parameters
 
-    @property
-    def batch_size(self) -> int:
-        """Return pseudo-batch size for API compatibility.
-
-        This NumPy class represents one airfoil only.
-
-        Math:
-            B = 1
-
-        Args:
-            None.
-
-        Returns:
-            int: Always 1.
-        """
-        return 1
-
-    @property
-    def is_batched(self) -> bool:
-        """Indicate whether multiple airfoils are represented.
-
-        Math:
-            is_batched = (B > 1)
-
-        Args:
-            None.
-
-        Returns:
-            bool: Always False for this class.
-        """
-        return False
-
-    def __len__(self) -> int:
-        """Return number of represented airfoils.
-
-        Math:
-            len(self) = 1
-
-        Args:
-            None.
-
-        Returns:
-            int: Always 1.
-        """
-        return 1
-
-    def evaluate_at(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Evaluate upper and lower ordinates at chord locations x.
-
-        This follows the geometry-module convention of exposing an explicit
-        `evaluate_at` method rather than a torch-style `forward` entry point.
-
-        Math:
-            y_u = upper_surface.evaluate_at(x)[:, 1]
-            y_l = lower_surface.evaluate_at(x)[:, 1]
-
-        Args:
-            x (np.ndarray): Chordwise locations in [0, 1], shape [N].
-
-        Returns:
-            Tuple[np.ndarray, np.ndarray]: (y_upper, y_lower), each shape [N].
-        """
-        x = ensure_1d_vector(x)
-        if np.any((x < 0.0) | (x > 1.0)):
-            raise ValueError("x must be in [0, 1]")
-        y_upper = self.upper_surface.evaluate_at(x)[:, 1]
-        y_lower = self.lower_surface.evaluate_at(x)[:, 1]
-        return y_upper, y_lower
-
-    def coordinates_at(self, x: np.ndarray, dtype=np.float64) -> np.ndarray:
-        """Return Selig-format coordinates sampled at x locations.
-
-        The order is TE->LE on the upper side and LE->TE on the lower side,
-        excluding duplicate leading-edge point.
-
-        Math:
-            P = [ (x, y_u)[::-1], (x, y_l)[1:] ]
-
-        Args:
-            x (np.ndarray): Chordwise locations in [0, 1], shape [N].
-            dtype (np.dtype): Output floating dtype.
-
-        Returns:
-            np.ndarray: Coordinates with shape [2N-1, 2].
-        """
-        x = ensure_1d_vector(x)
-        y_upper, y_lower = self.evaluate_at(x)
-        return np.vstack(
-            [
-                np.column_stack([x, y_upper])[::-1],
-                np.column_stack([x, y_lower])[1:],
-            ]
-        ).astype(dtype).view(Point2D)
-
-    @property
-    def surface(self) -> CSTAirfoilSurface:
-        """Return compatibility perimeter wrapper around both surfaces.
-
-        Math:
-            surface(u) switches between y_u and y_l via x(u)=|1-2u|
-
-        Args:
-            None.
-
-        Returns:
-            CSTAirfoilSurface: Parametric wrapper object.
-        """
-        return CSTAirfoilSurface(self.upper_surface, self.lower_surface)
-
-    def _validate_thickness(self) -> bool:
-        """Check sampled thickness non-negativity.
-
-        The check uses cosine spacing to emphasize LE/TE resolution.
-
-        Math:
-            valid iff min_x t(x) >= 0 over sampled nodes
-
-        Args:
-            None.
-
-        Returns:
-            bool: True when sampled thickness is non-negative.
-        """
-        beta = np.linspace(0.0, np.pi, 512)
-        x = 0.5 * (1.0 - np.cos(beta))
-        return bool(np.all(self.thickness_at(x) >= 0.0))
-
     def plot(
         self,
         title: Optional[str] = None,
@@ -1999,24 +2275,6 @@ class KulfanAirfoil(AirfoilBase):
             fig.savefig(save_dir)
 
         return fig, ax
-
-
-class CSTAirfoil(KulfanAirfoil):
-    """Backward-compatible alias for the NumPy Kulfan airfoil implementation.
-
-    This class intentionally adds no behavior and exists only so legacy code
-    importing `CSTAirfoil` continues to function with the updated Kulfan/CST
-    representation.
-
-    Math:
-        CSTAirfoil == KulfanAirfoil
-
-    Args:
-        Same as `KulfanAirfoil`.
-
-    Returns:
-        KulfanAirfoil: Behaviorally identical instance.
-    """
 
 
 class PARSECAirfoil(AirfoilBase):
