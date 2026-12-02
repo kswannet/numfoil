@@ -66,6 +66,22 @@ def test_fit_is_close_to_the_data_bspline(airfoils, cls, name):
 
 
 @pytest.mark.parametrize("cls", PARAMETERIZATIONS)
+def test_distance_to_is_the_normal_distance(airfoils, cls):
+    """Zero for points on the surface curves, the offset for points moved
+    along the surface normal (also near the nose, where y at fixed x is not)."""
+    airfoil = airfoils[(cls, "naca2412")]
+    u = np.linspace(0.002, 0.998, 40)
+    on_surface = np.vstack([airfoil.upper_surface.evaluate_at(u), airfoil.lower_surface.evaluate_at(u)])
+    assert airfoil.distance_to(on_surface).max() < 2e-7
+    for parameter in (0.01, 0.5):
+        point = airfoil.upper_surface.evaluate_at(np.array([parameter])).reshape(-1)
+        tangent = airfoil.upper_surface.tangent_at(np.array([parameter])).reshape(-1)
+        normal = np.array([-tangent[1], tangent[0]]) / np.linalg.norm(tangent)
+        distance = airfoil.distance_to((point + 1e-3 * normal)[np.newaxis])
+        np.testing.assert_allclose(distance, 1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("cls", PARAMETERIZATIONS)
 @pytest.mark.parametrize("name", FILES)
 def test_shared_geometry_is_consistent(airfoils, cls, name):
     """Crests on their own surface, maximum thickness at (x, t), and a positive
@@ -211,6 +227,42 @@ def test_bezier_nose_control_point_stays_on_its_side():
     lower_y[1] = 0.003  # wrong side
     lower = Bezier(np.column_stack([x_control, lower_y]))
     u = np.linspace(0, 1, 200)
-    airfoil = BezierAirfoil.fit(upper.evaluate_at(u), lower.evaluate_at(u))
+    airfoil = BezierAirfoil.fit(upper.evaluate_at(u), lower.evaluate_at(u), smoothing=0.0)
     assert airfoil.lower_surface.control_points[1, 1] == pytest.approx(-0.002)
     np.testing.assert_allclose(airfoil.upper_surface.control_points, upper.control_points, atol=1e-6)
+
+
+def test_bezier_parameter_at_x_inverts_x_of_u():
+    """Also at the vertical tangent of the leading edge (two control points at x = 0)."""
+    x_control = np.concatenate([[0.0], cosine_spacing(0, 1, 13)])
+    curve = Bezier(np.column_stack([x_control, 0.06 * np.sin(np.pi * np.sqrt(x_control))]))
+    x = np.concatenate([[0.0, 1e-6], cosine_spacing(0, 1, 300)[1:]])
+    u = curve.parameter_at_x(x)
+    np.testing.assert_allclose(curve.evaluate_at(u)[:, 0], x, atol=1e-12)
+    assert u[0] == 0.0 and u[-1] == pytest.approx(1.0)
+
+
+def test_bezier_smoothing_keeps_the_control_points_near_the_surface():
+    """Without smoothing, 18 control points per surface reach |y| > 1 on
+    naca2412 (thickness 0.12); smoothing 1e-7 keeps them below 0.2 while the
+    fit stays close to the data."""
+    path = os.path.join(DATA, "naca2412.dat")
+    plain = BezierAirfoil.from_file(path, n_control_points=18, smoothing=0.0)
+    smooth = BezierAirfoil.from_file(path, n_control_points=18, smoothing=1e-7)
+    assert np.abs(plain.control_points[:, 1]).max() > 1.0
+    assert np.abs(smooth.control_points[:, 1]).max() < 0.2
+    reference = BsplineAirfoil.from_file(path)
+    assert np.abs(smooth.upper_surface_at(X) - reference.upper_surface_at(X)).max() < 5e-4
+    assert np.abs(smooth.lower_surface_at(X) - reference.lower_surface_at(X)).max() < 5e-4
+
+
+def test_bezier_free_x_recovers_the_control_points():
+    """Started from cosine-spaced x, the fit with free x finds the control
+    points of the curve the data lies on; the first two and the last x stay."""
+    control_points = np.array([[0, 0], [0, 0.03], [0.05, 0.06], [0.2, 0.08], [0.5, 0.07], [0.8, 0.03], [1.0, 0.001]])
+    points = Bezier(control_points).evaluate_at(np.linspace(0, 1, 300))
+    start = np.concatenate([[0.0], cosine_spacing(0, 1, 6)])
+    fixed = Bezier.fit(points, start, fixed_y={0: 0.0, 6: 0.001})
+    free = Bezier.fit(points, start, fixed_y={0: 0.0, 6: 0.001}, free_x=True)
+    assert np.abs(fixed.control_points - control_points).max() > 1e-2
+    np.testing.assert_allclose(free.control_points, control_points, atol=1e-6)

@@ -639,6 +639,28 @@ class AirfoilBase(ABC):
             np.column_stack([x, self.lower_surface_at(x)])[1:],
         ]).view(Point2D)
 
+    def distance_to(self, points: np.ndarray, n_points: int = 2001) -> np.ndarray:
+        """Shortest distance from each point to the airfoil surface.
+
+        Used to measure how well a parameterization reproduces coordinate
+        data, e.g. the raw ``.dat`` points: the distance is measured normal to
+        the surface, so it does not blow up near the nose like a difference
+        in y at fixed x does, and it is the same measure for every curve type.
+        It is the smaller of the distances to the upper and the lower surface
+        curve (`Curve.distance_to`).
+
+        Args:
+            points (np.ndarray): Points [N, 2] in the airfoil's frame.
+            n_points (int): Samples per surface curve. Defaults to 2001.
+
+        Returns:
+            np.ndarray: Distances [N].
+        """
+        return np.minimum(
+            self.upper_surface.distance_to(points, n_points),
+            self.lower_surface.distance_to(points, n_points),
+        )
+
     def plot(self, n_points=1000, show=True, **pltkwargs):
         """Plots the airfoil geometry."""
         x = cosine_spacing(0, 1, num=n_points)
@@ -1026,11 +1048,12 @@ class BezierAirfoil(AirfoilBase):
         n_control_points: int = 13,
         control_point_spacing: str | np.ndarray = "cosine",
         trailing_edge_thickness: float | None = None,
+        smoothing: float = 2e-10,
+        free_x: bool = False,
         name: str = "",
         description: str = "",
     ) -> "BezierAirfoil":
-        """Fits a Bezier curve to each surface by linear least squares
-        (`Bezier.fit`).
+        """Fits a Bezier curve to each surface by least squares (`Bezier.fit`).
 
         Both curves share the x-values of their control points: the leading
         edge (0, 0), followed by ``n_control_points`` values of
@@ -1039,7 +1062,19 @@ class BezierAirfoil(AirfoilBase):
         a rounded nose with a vertical tangent. The last control point is the
         trailing edge, taken from the data or from ``trailing_edge_thickness``.
         Only the y-values of the control points in between are fitted, for the
-        upper and lower surface separately.
+        upper and lower surface separately; with ``free_x`` also their x-values
+        (the leading edge, the point above it and the trailing edge stay).
+
+        Without ``smoothing``, the control points of a fit with many control
+        points oscillate with large amplitude (median largest |y| 0.6 with 13
+        and 7 with 18 control points per side on the UIUC airfoils) while the
+        curve stays close to the data; with 9 per side they stay near the
+        surface (0.19). The default 2e-10 is the largest weight that keeps
+        the fitting error within 10% of plain least squares for six test
+        airfoils with 13 control points per side; it reduces the oscillation
+        only partly. Larger weights (e.g. 1e-7) bound the control points at
+        the cost of accuracy. See ``docs/parameterizations_demo.ipynb``,
+        section 2.3, and ``docs/bezier_fit_demo.ipynb``.
 
         The control point above (below) the leading edge must lie on its own
         side of the chord, at |y| >= 0.002: on the other side the curve would
@@ -1051,6 +1086,7 @@ class BezierAirfoil(AirfoilBase):
         Math:
             X = [0, s_1 = 0, s_2, ..., s_n = 1],  s = control_point_spacing
             Y_0 = 0,  Y_n = y(1),  Y_1..Y_{n-1} by least squares
+            + smoothing sum_i (Y_{i-1} - 2 Y_i + Y_{i+1})^2
             s Y_1 >= 0.002,  s = +1 (upper), -1 (lower)
 
         Args:
@@ -1073,6 +1109,15 @@ class BezierAirfoil(AirfoilBase):
                 Thickness of the trailing edge. If specified, the end control
                 points are placed at (1, +-t/2). If None, they are the last data
                 points. Defaults to None.
+            smoothing (float):
+                Weight of the penalty on the second differences of the
+                control-point y, relative to the mean squared residual. 0 gives
+                plain least squares. Defaults to 2e-10.
+            free_x (bool):
+                Also fit the x-values of the inner control points, starting from
+                ``control_point_spacing``. Fits about 3 times closer, but takes
+                ~0.2 s per airfoil with 8 and ~0.7 s with 13 control points
+                (fixed x: ~4 ms). Defaults to False.
             name (str):
                 Name of the airfoil.
             description (str):
@@ -1109,10 +1154,12 @@ class BezierAirfoil(AirfoilBase):
                 len(control_point_x) - 1:
                     points[-1, 1] if trailing_edge_thickness is None else sign * trailing_edge_thickness / 2,
             }
-            curve = Bezier.fit(points, control_point_x, fixed_y=fixed_y)
+            curve = Bezier.fit(points, control_point_x, fixed_y=fixed_y, smoothing=smoothing, free_x=free_x)
             # keep the control point next to the leading edge on its own side
             if sign * curve.control_points[1, 1] < 0.002:
-                curve = Bezier.fit(points, control_point_x, fixed_y={**fixed_y, 1: sign * 0.002})
+                curve = Bezier.fit(
+                    points, control_point_x, fixed_y={**fixed_y, 1: sign * 0.002}, smoothing=smoothing, free_x=free_x
+                )
             curves.append(curve)
         return cls(
             curves[0],

@@ -7,10 +7,12 @@ from abc import ABC, abstractmethod
 import numpy as np
 import scipy.optimize as opt
 import scipy.interpolate as si
+from scipy.spatial import KDTree
 from scipy.special import comb
 import matplotlib.pyplot as plt
 
 from .geom2d import normalize_2d, rotate_2d_90ccw, Point2D, Geom2D
+from ..util import cosine_spacing
 # from .data import NormalizedAirfoilCoordinates
 
 
@@ -87,6 +89,58 @@ class Curve(ABC):
         """Return the radius of curvature on the curve at given location ``u``."""
         curvature = self.curvature_at(x)
         return np.where(curvature != 0, 1 / curvature, np.inf)
+
+    def distance_to(self, points: np.ndarray, n_points: int = 2001) -> np.ndarray:
+        """Shortest distance from each point to the curve.
+
+        Two stages, both on polylines through points of the curve:
+
+        1. The curve is sampled at ``n_points`` cosine-spaced values of its
+           parameter (x for explicit curves, u for parametric ones), and the
+           sample nearest to each point is found (KD-tree).
+        2. Around that sample (two samples to either side), the curve is
+           sampled again at 33 points; this is repeated once around the
+           nearest new sample. Each time the samples are 8 times closer.
+           The distance to the last polyline is returned.
+
+        The refinement matters where the samples of the first stage are
+        sparse, e.g. at the nose of a curve around the whole airfoil
+        (u ~ 0.5): without it, a sharp nose (radius 0.002) is missed by up to
+        5e-6. With it, the error is below ~1e-7 chord everywhere. The closest
+        point lies within one sample of the nearest one unless the point lies
+        beyond the local centre of curvature.
+
+        Math:
+            t_ij = clip(((p_i - a_j) . (b_j - a_j)) / ||b_j - a_j||^2, 0, 1)
+            d_i = min_j ||p_i - a_j - t_ij (b_j - a_j)||
+            for the 32 segments a_j -> b_j of the last polyline.
+
+        Args:
+            points (np.ndarray): Points [N, 2] in the frame of the curve.
+            n_points (int): Number of samples of the first stage. Defaults
+                to 2001.
+
+        Returns:
+            np.ndarray: Distances [N].
+        """
+        points = np.asarray(points, dtype=float).reshape(-1, 2)
+        u = cosine_spacing(0, 1, num=n_points)
+        _, nearest = KDTree(np.asarray(self.evaluate_at(u), dtype=float)).query(points)
+        low = u[np.clip(nearest - 2, 0, n_points - 1)]
+        high = u[np.clip(nearest + 2, 0, n_points - 1)]
+        rows = np.arange(len(points))
+        for refinement in range(2):
+            local_u = low[:, np.newaxis] + (high - low)[:, np.newaxis] * np.linspace(0.0, 1.0, 33)  # [N, 33]
+            local = np.asarray(self.evaluate_at(local_u.ravel()), dtype=float).reshape(len(points), 33, 2)
+            if refinement == 0:
+                nearest = np.argmin(np.sum((local - points[:, np.newaxis]) ** 2, axis=-1), axis=1)
+                low = local_u[rows, np.clip(nearest - 2, 0, 32)]
+                high = local_u[rows, np.clip(nearest + 2, 0, 32)]
+        start, segment = local[:, :-1], np.diff(local, axis=1)
+        to_point = points[:, np.newaxis] - start
+        length_squared = np.maximum(np.sum(segment**2, axis=-1), 1e-30)
+        t = np.clip(np.sum(to_point * segment, axis=-1) / length_squared, 0.0, 1.0)
+        return np.min(np.linalg.norm(to_point - t[..., np.newaxis] * segment, axis=-1), axis=1)
 
     def plot(self, num_points: int = 2000, fig=None, ax=None, save=True) -> None:
         """Plot the curve using matplotlib."""
@@ -501,34 +555,133 @@ class Bezier(ParametricCurve):
         )
         return np.asarray(hodograph.evaluate_at(u, dtype=dtype))
 
+    def parameter_at_x(self, x: Union[float, np.ndarray]) -> np.ndarray:
+        """Return the curve parameter u at which the curve reaches x.
+
+        With non-decreasing control-point x, x(u) is non-decreasing (a Bezier
+        curve does not oscillate more than its control polygon), so u is
+        unique wherever x(u) increases. It is interpolated on 1001 values of
+        u and refined by Newton steps on x(u) - x = 0, with x'(u) from the
+        hodograph. Where x'(u) = 0 (at u = 0 for a vertical tangent, i.e. two
+        control points at the first x), the step is skipped.
+
+        Math:
+            u <- clip(u - (x(u) - x) / x'(u), 0, 1)
+
+        Args:
+            x (float | np.ndarray): x-values within the x-range of the curve.
+
+        Returns:
+            np.ndarray: Curve parameters u in [0, 1] with shape [N].
+        """
+        x = np.atleast_1d(np.asarray(x, dtype=float))
+        control_x = self._control_points[:, 0]
+        if np.any(np.diff(control_x) < 0.0):
+            raise ValueError("parameter_at_x needs non-decreasing control-point x")
+        u_grid = np.linspace(0.0, 1.0, 1001)
+        u = np.interp(x, self.bernstein_basis(u_grid, self.degree) @ control_x, u_grid)
+        derivative_x = self.degree * np.diff(control_x)  # control points of x'(u)
+        for _ in range(6):
+            slope = self.bernstein_basis(u, self.degree - 1) @ derivative_x
+            residual = self.bernstein_basis(u, self.degree) @ control_x - x
+            step = np.divide(residual, slope, out=np.zeros_like(u), where=slope > 1e-12)
+            u = np.clip(u - step, 0.0, 1.0)
+        return u
+
+    @classmethod
+    def _least_squares_y(
+        cls,
+        points: np.ndarray,
+        control_point_x: np.ndarray,
+        fixed_y: dict[int, float] | None,
+        smoothing: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Solve the damped linear least-squares problem of `fit` for fixed
+        control-point x.
+
+        Args:
+            points (np.ndarray): Data points [N, 2].
+            control_point_x (np.ndarray): x-values of the control points
+                [n + 1], non-decreasing.
+            fixed_y (dict[int, float] | None): Fixed y-values {index: y}.
+            smoothing (float): Weight of the second-difference penalty.
+
+        Returns:
+            tuple: (y-values of all control points [n + 1], weighted residuals
+                of the system: N data rows, then n - 1 penalty rows).
+        """
+        degree = len(control_point_x) - 1
+        u = cls(np.column_stack([control_point_x, np.zeros(degree + 1)])).parameter_at_x(points[:, 0])
+        system = np.vstack([
+            cls.bernstein_basis(u, degree) / np.sqrt(len(points)),
+            np.sqrt(smoothing) * np.diff(np.eye(degree + 1), n=2, axis=0),
+        ])
+        target = np.concatenate([points[:, 1] / np.sqrt(len(points)), np.zeros(degree - 1)])
+
+        # fixed values move to the right-hand side
+        y_control = np.zeros(degree + 1)
+        free = np.ones(degree + 1, dtype=bool)
+        for index, value in (fixed_y or {}).items():
+            y_control[index] = value
+            free[index] = False
+        rhs = target - system[:, ~free] @ y_control[~free]
+        y_control[free] = np.linalg.lstsq(system[:, free], rhs, rcond=None)[0]
+        return y_control, system[:, free] @ y_control[free] - rhs
+
     @classmethod
     def fit(
         cls,
         points: np.ndarray,
         control_point_x: np.ndarray,
         fixed_y: dict[int, float] | None = None,
+        smoothing: float = 0.0,
+        free_x: bool = False,
     ) -> "Bezier":
-        """Fit the y-values of the control points by linear least squares.
+        """Fit the control points to data points by least squares.
 
         With the x-values of the control points fixed and non-decreasing,
         x(u) is a fixed monotonic function, so every data point has a known
-        curve parameter u_k with x(u_k) = x_k (interpolated on a fine grid).
-        The y-values of the control points then enter linearly, and the fit
-        is a linear least-squares problem. Fixed y-values (e.g. of the end
-        points) are moved to the right-hand side.
+        curve parameter u_k with x(u_k) = x_k (`parameter_at_x`). The
+        y-values of the control points then enter linearly, and the fit is a
+        linear least-squares problem. Fixed y-values (e.g. of the end points)
+        are moved to the right-hand side.
+
+        A Bezier curve of high degree fitted this way can reach the data with
+        large control-point y of alternating sign: neighbouring Bernstein
+        polynomials of high degree are nearly parallel, so the oscillations
+        cancel on the curve. ``smoothing`` penalizes the second differences of
+        the control-point y (the damping term ``"deriv"`` of the former
+        SLSQP fit, here part of the linear problem). It is weighted against
+        the mean squared residual, so it does not depend on the number of
+        data points.
+
+        With ``free_x``, the x-values between the control point(s) at the
+        first x and the last control point are fitted as well (variable
+        projection): for every candidate x, the y-values follow from the
+        linear problem above, and ``scipy.optimize.least_squares`` moves the
+        x. The x-values stay increasing and inside their range because they
+        are written as the cumulative sum of softmax(z) gaps. ``control_point_x``
+        is the initial guess.
 
         Math:
             u_k: x(u_k) = x_k,  x(u) = sum_i b_{i,n}(u) X_i
-            Y* = argmin_Y sum_k (sum_i b_{i,n}(u_k) Y_i - y_k)^2
+            Y* = argmin_Y 1/N sum_k (sum_i b_{i,n}(u_k) Y_i - y_k)^2
+                          + smoothing sum_i (Y_{i-1} - 2 Y_i + Y_{i+1})^2
+            free_x: X_i = X_f + (X_n - X_f) sum_{j<=i} softmax(z)_j
 
         Args:
             points (np.ndarray): Data points [N, 2], with x within the range
                 of ``control_point_x``.
             control_point_x (np.ndarray): x-values of the control points
-                [n + 1], non-decreasing.
+                [n + 1], non-decreasing (strictly increasing after the first
+                value with ``free_x``).
             fixed_y (dict[int, float], optional): y-values of control points
                 that are not fitted, as {index: y}. Defaults to None (all
                 fitted).
+            smoothing (float): Weight of the second-difference penalty on the
+                control-point y. Defaults to 0 (plain least squares).
+            free_x (bool): Also fit the x-values of the inner control points.
+                Defaults to False.
 
         Returns:
             Bezier: Fitted curve.
@@ -537,21 +690,32 @@ class Bezier(ParametricCurve):
         control_point_x = np.asarray(control_point_x, dtype=float)
         if np.any(np.diff(control_point_x) < 0.0):
             raise ValueError("control_point_x must be non-decreasing")
-        degree = len(control_point_x) - 1
+        first = np.flatnonzero(control_point_x == control_point_x[0]).max()
+        last = len(control_point_x) - 1
+        if free_x and last - first >= 2:
+            gaps = np.diff(control_point_x[first:])
+            if np.any(gaps <= 0.0):
+                raise ValueError("free_x needs strictly increasing control_point_x after the first value")
+            length = control_point_x[last] - control_point_x[first]
 
-        # curve parameter of every data point: invert the monotonic x(u)
-        u_grid = np.linspace(0.0, 1.0, 100001)
-        x_grid = cls.bernstein_basis(u_grid, degree) @ control_point_x
-        basis = cls.bernstein_basis(np.interp(points[:, 0], x_grid, u_grid), degree)  # [N, n + 1]
+            def free_control_point_x(z: np.ndarray) -> np.ndarray:
+                z = np.concatenate([[0.0], z])
+                weights = np.exp(z - z.max())
+                x = control_point_x.copy()
+                x[first + 1:last] = control_point_x[first] + length * np.cumsum(weights)[:-1] / weights.sum()
+                return x
 
-        # fixed values move to the right-hand side
-        y_control = np.zeros(degree + 1)
-        free = np.ones(degree + 1, dtype=bool)
-        for index, value in (fixed_y or {}).items():
-            y_control[index] = value
-            free[index] = False
-        rhs = points[:, 1] - basis[:, ~free] @ y_control[~free]
-        y_control[free] = np.linalg.lstsq(basis[:, free], rhs, rcond=None)[0]
+            # the residuals are ~1e-5 (chord units); scaled to 1 at the start,
+            # so that the default tolerances of least_squares apply
+            scale = 1.0 / max(np.linalg.norm(cls._least_squares_y(points, control_point_x, fixed_y, smoothing)[1]), 1e-300)
+            result = opt.least_squares(
+                lambda z: scale * cls._least_squares_y(points, free_control_point_x(z), fixed_y, smoothing)[1],
+                np.log(gaps[1:] / gaps[0]),
+                bounds=(-20.0, 20.0),  # gaps between e^-20 and e^20 times the first one
+                x_scale="jac",
+            )
+            control_point_x = free_control_point_x(result.x)
+        y_control = cls._least_squares_y(points, control_point_x, fixed_y, smoothing)[0]
         return cls(np.column_stack([control_point_x, y_control]))
 
 
