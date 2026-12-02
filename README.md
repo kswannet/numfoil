@@ -15,6 +15,11 @@ NumFoil:
 pip install  git+https://github.com/skilkis/numfoil.git
 ```
 
+## Documentation
+
+- [Airfoil repair and normalization](docs/airfoil_repair.md): how coordinate files
+  (e.g. UIUC) are cleaned and normalized, with every repair case and examples.
+
 <!-- Un-wrapped URL's below (Mostly for Badges) -->
 [python_badge]: https://img.shields.io/badge/python-3.8-blue.svg
 [apache_badge]: https://img.shields.io/badge/license-Apache%202.0-brightgreen.svg
