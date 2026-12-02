@@ -6,6 +6,7 @@ import warnings
 from .curve import TorchCSTCurve, KulfanModifiedCST, TorchPARSECCurve
 from ..data import datafile, normalization
 from ..data.repair import repair_negative_thickness_points_torch as fix_t
+from ..geometry.fitting import equality_constrained_lstsq
 from .parameterization import PARSEC #, KulfanCST
 
 from typing import Optional, Tuple, Literal
@@ -713,6 +714,272 @@ class TorchKulfanAirfoil(nn.Module):
             fig.savefig(filepath, )
         return fig, ax
 
+    @staticmethod
+    def _cst_design_matrix(x: torch.Tensor, n_coefficients: int, n1: float, n2: float) -> torch.Tensor:
+        """CST basis C(x) * binom(n, k) * x^k * (1 - x)^(n - k) with class
+        function C(x) = x^n1 * (1 - x)^n2; x [B, N] -> [B, N, K]."""
+        dtype, device = x.dtype, x.device
+        k = torch.arange(n_coefficients, device=device, dtype=dtype)  # [K]
+        n = n_coefficients - 1
+        n_plus_1 = torch.full((n_coefficients,), n + 1.0, dtype=dtype, device=device)
+        binom = torch.exp(
+            torch.lgamma(n_plus_1)
+            - torch.lgamma(k + 1.0)
+            - torch.lgamma(n_plus_1 - k)
+        ).unsqueeze(0)  # [1, K]
+        Cx = torch.pow(x, n1) * torch.pow(1.0 - x, n2)  # [B, N]
+        Bx = torch.pow(x.unsqueeze(-1), k) * torch.pow(1.0 - x.unsqueeze(-1), n - k)  # [B, N, K]
+        return Cx.unsqueeze(-1) * Bx * binom  # [B, N, K]
+
+    @classmethod
+    def _least_squares_system(
+        cls,
+        upper_points: torch.Tensor,
+        lower_points: torch.Tensor,
+        n_coefficients: int = 8,
+        n1: float = 0.5,
+        n2: float = 1.0,
+        trailing_edge_solution: Literal["fit", "data"] = "data",
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """The joint least-squares problem M c = y that :meth:`fit` solves with
+        Kulfan modifiers (see the equation in its docstring).
+
+        Args:
+            upper_points (torch.Tensor): Upper surface points [B, N_u, 2].
+            lower_points (torch.Tensor): Lower surface points [B, N_l, 2].
+            n_coefficients (int): CST coefficients per surface, K.
+            n1 (float): Class exponent near x=0.
+            n2 (float): Class exponent near x=1.
+            trailing_edge_solution (Literal["fit", "data"]): With ``"data"``
+                the trailing-edge thickness is taken from the data and moved
+                to the right-hand side; with ``"fit"`` it is an unknown.
+
+        Returns:
+            Tuple: ``M`` [B, N_u + N_l, 2K+1 (+1 for "fit")], ``y``
+            [B, N_u + N_l, 1] and the trailing-edge thickness taken from the
+            data [B, 1] (None for ``"fit"``). Unknowns c = [a_u (K), a_l (K),
+            w_le (, t_te)].
+        """
+        x_upper = upper_points[..., 0]  # [B, N_u]
+        x_lower = lower_points[..., 0]  # [B, N_l]
+        y_upper = upper_points[..., 1]  # [B, N_u]
+        y_lower = lower_points[..., 1]  # [B, N_l]
+
+        batch_size = upper_points.shape[0]
+        dtype = upper_points.dtype
+        device = upper_points.device
+        n = n_coefficients - 1
+
+        Mx_upper = cls._cst_design_matrix(x_upper, n_coefficients, n1, n2)  # [B, N_upper, K]
+        Mx_lower = cls._cst_design_matrix(x_lower, n_coefficients, n1, n2)  # [B, N_lower, K]
+
+        # Shared LE modifier weights
+        le_mod_upper = x_upper * torch.pow(1.0 - x_upper, n + 0.5)  # [N_upper]
+        le_mod_lower = x_lower * torch.pow(1.0 - x_lower, n + 0.5)  # [N_lower]
+
+        # TE modifier weights (with sign for surface)
+        te_mod_upper = x_upper / 2.0  # [1, N_upper] (positive for upper)
+        te_mod_lower = -x_lower / 2.0  # [1, N_lower] (negative for lower)
+
+        te_thickness = None
+        # If using data-driven TE solution to avoid negative solution, move
+        # known TE contribution to RHS by subtracting it from the targets
+        if trailing_edge_solution == "data":
+            # Pre-determine trailing edge thickness from data
+            te_thickness = (
+                y_upper[..., -1] - y_lower[..., -1]
+            ).round(decimals=6).clamp_min(0.0).unsqueeze(-1)  # [B, 1]
+
+            # Known TE contribution moved to RHS, so subtract here:
+            # upper uses +x/2 * t_te, lower uses -x/2 * t_te
+            y_upper = y_upper - te_mod_upper * te_thickness
+            y_lower = y_lower - te_mod_lower * te_thickness
+
+        # Zeros for the off-diagonal blocks
+        # zeros_upper: [B, N_upper, K]
+        zeros_upper = torch.zeros(
+            batch_size, x_upper.size(-1), n_coefficients, device=device, dtype=dtype,
+        )
+        # zeros_lower: [B, N_lower, K]
+        zeros_lower = torch.zeros(
+            batch_size, x_lower.size(-1), n_coefficients, device=device, dtype=dtype
+        )
+
+        # Construct the Upper Block: [Mx_upper | 0 | le_mod]
+        # Dimensions: [B, N_upper, K + K + 1] = [B, N_upper, 2K+1]
+        M_upper = torch.cat(
+            [
+                Mx_upper,                     # Upper coeffs basis
+                zeros_upper,                  # Lower coeffs basis (zeros)
+                le_mod_upper.unsqueeze(-1),   # Shared LE weight basis
+                # te_mod_upper.unsqueeze(-1),   # Shared TE thickness basis, moved to RHS
+            ],
+            dim=-1,
+        )  # [B, N_upper, 2K+1]
+
+        # Construct the Lower Block: [0 | Mx_lower | le_mod]
+        # Dimensions: [B, N_lower, 2K+1]
+        M_lower = torch.cat(
+            [
+                zeros_lower,                  # Upper coeffs basis (zeros)
+                Mx_lower,                     # Lower coeffs basis
+                le_mod_lower.unsqueeze(-1),   # Shared LE weight basis
+                # te_mod_lower.unsqueeze(-1),   # Shared TE thickness basis, moved to RHS
+            ],
+            dim=-1,
+        )  # [B, N_lower, 2K+1]
+
+        # If solving for TE thickness, add TE modifier to design matrix
+        if trailing_edge_solution == "fit":
+            # [Mx_upper | 0 | le_mod | te_mod]
+            M_upper = torch.cat(
+                [
+                    M_upper,
+                    te_mod_upper.unsqueeze(-1)  # Shared TE thickness basis
+                ],
+                dim=-1
+            )  # [B, N_upper, 2K+2]
+            # [Mx_lower | 0 | le_mod | te_mod]
+            M_lower = torch.cat(
+                [
+                    M_lower,
+                    te_mod_lower.unsqueeze(-1)  # Shared TE thickness basis
+                ],
+                dim=-1
+            )  # [B, N_lower, 2K+2]
+
+        # Combined design matrix and targets
+        M_combined = torch.cat([M_upper, M_lower], dim=1)  # [1, N_upper + N_lower, 2*K+1(2)]
+        y_combined = torch.cat([y_upper, y_lower], dim=1).unsqueeze(-1)  # [1, N_total, 1] adjusted for known TE contribution
+        return M_combined, y_combined, te_thickness
+
+    @classmethod
+    def thickness_rows(
+        cls,
+        x: np.ndarray,
+        te_thickness: float = 0.0,
+        n_coefficients: int = 8,
+        n1: float = 0.5,
+        n2: float = 1.0,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Thickness as a linear function of the unknowns of :meth:`fit`.
+
+        With Kulfan modifiers and ``trailing_edge_solution="data"`` the
+        unknowns are c = [a_u (K), a_l (K), w_le], and
+
+            t(x) = y_upper(x) - y_lower(x) = T(x) c + t0(x),
+            T(x) = [B(x), -B(x), 0],  t0(x) = t_te * x,
+
+        with B the CST basis. The leading-edge modifier is shared by both
+        surfaces and cancels. This is the Kulfan part of
+        `least_squares_without_crossing`.
+
+        Args:
+            x (np.ndarray): Chordwise check points [N].
+            te_thickness (float): Trailing-edge thickness t_te.
+            n_coefficients (int): CST coefficients per surface, K.
+            n1 (float): Class exponent near x=0.
+            n2 (float): Class exponent near x=1.
+
+        Returns:
+            Tuple[np.ndarray, np.ndarray]: ``T`` [N, 2K+1] and ``t0`` [N], float64.
+        """
+        x = torch.as_tensor(np.asarray(x, dtype=np.float64)).reshape(1, -1)
+        basis = cls._cst_design_matrix(x, n_coefficients, n1, n2)[0].numpy()  # [N, K]
+        T = np.hstack([basis, -basis, np.zeros((basis.shape[0], 1))])
+        return T, te_thickness * x[0].numpy()
+
+    @staticmethod
+    def wedge_row(n_coefficients: int = 8) -> np.ndarray:
+        """The trailing-edge wedge a_u[-1] - a_l[-1] as a row in the unknowns
+        of :meth:`thickness_rows`. Near a closed trailing edge the thickness
+        is (1 - x) times this wedge."""
+        row = np.zeros(2 * n_coefficients + 1)
+        row[n_coefficients - 1], row[2 * n_coefficients - 1] = 1.0, -1.0
+        return row
+
+    @staticmethod
+    def least_squares_without_crossing(
+        M: np.ndarray,
+        y: np.ndarray,
+        T: np.ndarray,
+        t0: np.ndarray,
+        wedge_row: np.ndarray | None = None,
+        bound: np.ndarray | float = 0.0,
+        max_iter: int = 30,
+        tol: float = 1e-10,
+    ) -> tuple[np.ndarray, list]:
+        """Least-squares fit whose surfaces do not cross.
+
+        Solves ``min ||M c - y||`` subject to ``T c + t0 >= bound``, for any
+        parameterization whose fit is linear least squares in c and whose
+        thickness is linear in c: t(x) = T(x) c + t0(x). Without a crossing the
+        plain least-squares solution is returned, so a fit that does not cross is
+        unchanged. Otherwise the result is the fit closest to the data (in the
+        least-squares sense) among those with t >= bound at every row of T.
+
+        Active-set method:
+
+        1. Solve without constraints.
+        2. If the thickness at the row closest to the trailing edge (the last
+           row of T) is negative and ``wedge_row @ c < 0``, add the constraint
+           ``wedge_row @ c >= 0``. A crossing caused by a negative trailing-edge
+           wedge reaches a closed trailing edge, and no finite set of thickness
+           rows can hold it there.
+        3. Otherwise add ``t >= bound`` at the most negative row.
+        4. Solve with the active constraints as equalities
+           (:func:`equality_constrained_lstsq`); drop the constraint with the
+           most negative Lagrange multiplier while any is negative.
+        5. Repeat from 2 until nothing crosses.
+
+        The parameterization supplies only M, y, T, t0 and the wedge row; for
+        Kulfan CST these come from `_least_squares_system`, `thickness_rows`
+        and `wedge_row`. The solver itself knows nothing about Kulfan. It is a
+        method of this class while the Kulfan repair is its only user; it moves
+        to `numfoil.geometry.fitting` when another parameterization uses it.
+
+        Args:
+            M (np.ndarray): Design matrix [N_data, P].
+            y (np.ndarray): Targets [N_data].
+            T (np.ndarray): Thickness rows [N_check, P], at check points ordered
+                by increasing x, without the leading and trailing edge points.
+            t0 (np.ndarray): Thickness offset [N_check].
+            wedge_row (np.ndarray, optional): Trailing-edge wedge as a row [P];
+                only for a closed trailing edge.
+            bound (np.ndarray | float): Minimum thickness per check point.
+            max_iter (int): Maximum number of constraints added.
+            tol (float): Thickness below ``bound - tol`` counts as crossing.
+
+        Returns:
+            tuple[np.ndarray, list]: Coefficients [P] and the active constraints
+                (row indices of T, and ``"wedge"``).
+        """
+        M, y, T, t0 = (np.asarray(a, dtype=np.float64) for a in (M, y, T, t0))
+        bound = np.broadcast_to(np.asarray(bound, dtype=np.float64), t0.shape)
+        c = np.linalg.lstsq(M, y, rcond=None)[0]
+        rows, rhs, active = [], [], []
+        for _ in range(max_iter):
+            gap = T @ c + t0 - bound
+            i = int(np.argmin(gap))
+            if gap[i] >= -tol:
+                return c, active
+            if wedge_row is not None and "wedge" not in active and wedge_row @ c < 0 and gap[-1] < 0:
+                rows.append(np.asarray(wedge_row, dtype=np.float64)); rhs.append(0.0); active.append("wedge")
+            else:
+                rows.append(T[i]); rhs.append(bound[i] - t0[i]); active.append(i)
+            while True:
+                G, h = np.array(rows), np.array(rhs)
+                c = equality_constrained_lstsq(M, y, G, h)
+                # KKT: M^T (M c - y) = G^T lam; a negative multiplier means the
+                # constraint pushes the wrong way and is not needed.
+                lam = np.linalg.lstsq(G.T, M.T @ (M @ c - y), rcond=None)[0]
+                if len(rows) == 1 or lam.min() >= -1e-12:
+                    break
+                j = int(np.argmin(lam))
+                rows.pop(j); rhs.pop(j); active.pop(j)
+        warnings.warn(f"least_squares_without_crossing: still crossing after {max_iter} constraints.")
+        return c, active
+
     @classmethod
     def fit(
         cls,
@@ -728,6 +995,8 @@ class TorchKulfanAirfoil(nn.Module):
         device: Optional[torch.device | str] = None,
         rcond: Optional[float] = None,
         repair_negative_thickness: bool = False,
+        zero_te_wedge: bool = False,
+        thickness_repair: Literal["local", "constrained"] = "local",
     ) -> "TorchKulfanAirfoil":
         """Jointly fit upper and lower surfaces to Selig-format coordinates with
         shared Kulfan modifiers for leading and trailing edge.
@@ -778,9 +1047,19 @@ class TorchKulfanAirfoil(nn.Module):
             trailing_edge_solution (Literal["fit", "data"]):
                 Whether to fit the trailing edge or use data-driven approach.
             repair_negative_thickness (bool):
-                If True, automatically applies an experimental local repair to
-                input point clouds when the fitted geometry has negative
-                thickness, then retries fit once.
+                If True, airfoils whose fit has negative thickness are repaired
+                locally and refitted (see :meth:`_force_positive_thickness`).
+                All other airfoils are unaffected.
+            zero_te_wedge (bool):
+                If True, constrain the last upper and lower CST coefficients to
+                be equal, i.e. a zero trailing-edge wedge angle (only with
+                ``use_kulfan_modifiers``). Used by the thickness repair.
+            thickness_repair (Literal["local", "constrained"]):
+                How ``repair_negative_thickness`` repairs a crossing fit (see
+                :meth:`_force_positive_thickness`). ``"local"`` (default):
+                zero-wedge refit, then local corrections and refits.
+                ``"constrained"``: the least-squares fit to the data with
+                thickness >= 0 (opt-in, not used for the GADes datasets).
 
         Returns:
             TorchKulfanAirfoil: Fitted model.
@@ -806,6 +1085,13 @@ class TorchKulfanAirfoil(nn.Module):
                 "coordinates must have shape [N, 2], but got:\n"
                 f" upper_points.shape={upper_points.shape}, "
                 f" lower_points.shape={lower_points.shape}"
+            )
+
+        if zero_te_wedge and not use_kulfan_modifiers:
+            raise ValueError("zero_te_wedge requires use_kulfan_modifiers=True.")
+        if thickness_repair not in ("local", "constrained"):
+            raise ValueError(
+                f"Invalid thickness_repair: {thickness_repair}. Must be 'local' or 'constrained'."
             )
 
         if trailing_edge_solution not in ("fit", "data"):
@@ -857,116 +1143,34 @@ class TorchKulfanAirfoil(nn.Module):
                 f"{upper_points.shape[-2]} and {lower_points.shape[-2]}."
             )
 
-        x_upper = upper_points[..., 0]  # [B, N_u]
-        x_lower = lower_points[..., 0]  # [B, N_l]
-        y_upper = upper_points[..., 1]  # [B, N_u]
-        y_lower = lower_points[..., 1]  # [B, N_l]
-
-        batch_size = upper_points.shape[0]
         dtype = upper_points.dtype
         eps = torch.finfo(dtype).eps
 
-        # Basis construction parameters
-        k = torch.arange(n_coefficients, device=target_device, dtype=dtype)  # [K]
-        n = n_coefficients - 1
-        n_plus_1 = torch.full((n_coefficients,), n + 1.0, dtype=dtype, device=target_device)
-        binom = torch.exp(
-            torch.lgamma(n_plus_1)
-            - torch.lgamma(k + 1.0)
-            - torch.lgamma(n_plus_1 - k)
-        ).unsqueeze(0)  # [1, K]
-
-        # Upper surface design matrix
-        Cx_upper = torch.pow(x_upper, n1) * torch.pow(1.0 - x_upper, n2)  # [1, N_upper]
-        Bx_upper = torch.pow(x_upper.unsqueeze(-1), k) * torch.pow(1.0 - x_upper.unsqueeze(-1), n - k)  # [1, N_upper, K]
-        Mx_upper = Cx_upper.unsqueeze(-1) * Bx_upper * binom  # [1, N_upper, K]
-
-        # Lower surface design matrix
-        Cx_lower = torch.pow(x_lower, n1) * torch.pow(1.0 - x_lower, n2)  # [1, N_lower]
-        Bx_lower = torch.pow(x_lower.unsqueeze(-1), k) * torch.pow(1.0 - x_lower.unsqueeze(-1), n - k)  # [1, N_lower, K]
-        Mx_lower = Cx_lower.unsqueeze(-1) * Bx_lower * binom  # [1, N_lower, K]
-
         if use_kulfan_modifiers:
-            # Shared LE modifier weights
-            le_mod_upper = x_upper * torch.pow(1.0 - x_upper, n + 0.5)  # [N_upper]
-            le_mod_lower = x_lower * torch.pow(1.0 - x_lower, n + 0.5)  # [N_lower]
-
-            # TE modifier weights (with sign for surface)
-            te_mod_upper = x_upper / 2.0  # [1, N_upper] (positive for upper)
-            te_mod_lower = -x_lower / 2.0  # [1, N_lower] (negative for lower)
-
-            # If using data-driven TE solution to avoid negative solution, move
-            # known TE contribution to RHS by subtracting it from the targets
-            if trailing_edge_solution == "data":
-                # Pre-determine trailing edge thickness from data
-                te_thickness = (
-                    y_upper[..., -1] - y_lower[..., -1]
-                ).round(decimals=6).clamp_min(0.0).unsqueeze(-1)  # [B, 1]
-
-                # Known TE contribution moved to RHS, so subtract here:
-                # upper uses +x/2 * t_te, lower uses -x/2 * t_te
-                y_upper = y_upper - te_mod_upper * te_thickness
-                y_lower = y_lower - te_mod_lower * te_thickness
-
-            # Zeros for the off-diagonal blocks
-            # zeros_upper: [B, N_upper, K]
-            zeros_upper = torch.zeros(
-                batch_size, x_upper.size(-1), n_coefficients, device=target_device, dtype=dtype,
-            )
-            # zeros_lower: [B, N_lower, K]
-            zeros_lower = torch.zeros(
-                batch_size, x_lower.size(-1), n_coefficients, device=target_device, dtype=dtype
+            M_combined, y_combined, te_thickness = cls._least_squares_system(
+                upper_points, lower_points, n_coefficients, n1, n2, trailing_edge_solution
             )
 
-            # Construct the Upper Block: [Mx_upper | 0 | le_mod]
-            # Dimensions: [B, N_upper, K + K + 1] = [B, N_upper, 2K+1]
-            M_upper = torch.cat(
-                [
-                    Mx_upper,                     # Upper coeffs basis
-                    zeros_upper,                  # Lower coeffs basis (zeros)
-                    le_mod_upper.unsqueeze(-1),   # Shared LE weight basis
-                    # te_mod_upper.unsqueeze(-1),   # Shared TE thickness basis, moved to RHS
-                ],
-                dim=-1,
-            )  # [B, N_upper, 2K+1]
-
-            # Construct the Lower Block: [0 | Mx_lower | le_mod]
-            # Dimensions: [B, N_lower, 2K+1]
-            M_lower = torch.cat(
-                [
-                    zeros_lower,                  # Upper coeffs basis (zeros)
-                    Mx_lower,                     # Lower coeffs basis
-                    le_mod_lower.unsqueeze(-1),   # Shared LE weight basis
-                    # te_mod_lower.unsqueeze(-1),   # Shared TE thickness basis, moved to RHS
-                ],
-                dim=-1,
-            )  # [B, N_lower, 2K+1]
-
-            # If solving for TE thickness, add TE modifier to design matrix
-            if trailing_edge_solution == "fit":
-                # [Mx_upper | 0 | le_mod | te_mod]
-                M_upper = torch.cat(
+            if zero_te_wedge:
+                # Equality constraint a_u[-1] = a_l[-1]: merge the two columns
+                # into one shared coefficient, solve, then copy it back.
+                i_u, i_l = n_coefficients - 1, 2 * n_coefficients - 1
+                M_combined = torch.cat(
                     [
-                        M_upper,
-                        te_mod_upper.unsqueeze(-1)  # Shared TE thickness basis
+                        M_combined[..., :i_u],
+                        M_combined[..., i_u:i_u + 1] + M_combined[..., i_l:i_l + 1],
+                        M_combined[..., i_u + 1:i_l],
+                        M_combined[..., i_l + 1:],
                     ],
-                    dim=-1
-                )  # [B, N_upper, 2K+2]
-                # [Mx_lower | 0 | le_mod | te_mod]
-                M_lower = torch.cat(
-                    [
-                        M_lower,
-                        te_mod_lower.unsqueeze(-1)  # Shared TE thickness basis
-                    ],
-                    dim=-1
-                )  # [B, N_lower, 2K+2]
-
-            # Combined design matrix and targets
-            M_combined = torch.cat([M_upper, M_lower], dim=1)  # [1, N_upper + N_lower, 2*K+1(2)]
-            y_combined = torch.cat([y_upper, y_lower], dim=1).unsqueeze(-1)  # [1, N_total, 1] adjusted for known TE contribution
+                    dim=-1,
+                )
 
             # Solve joint least squares
             solution = torch.linalg.lstsq(M_combined, y_combined, rcond=rcond).solution.squeeze()  # [B>1, 2*K+1(2)]
+            if zero_te_wedge:
+                solution = torch.cat(
+                    [solution[..., :i_l], solution[..., i_u:i_u + 1], solution[..., i_l:]], dim=-1
+                )
 
             # Extract parameters
             upper_coeffs = solution[..., :n_coefficients]
@@ -1005,6 +1209,9 @@ class TorchKulfanAirfoil(nn.Module):
             )
         else:
             # Plain CST: no shared modifiers
+            Mx_upper = cls._cst_design_matrix(upper_points[..., 0], n_coefficients, n1, n2)  # [B, N_u, K]
+            Mx_lower = cls._cst_design_matrix(lower_points[..., 0], n_coefficients, n1, n2)  # [B, N_l, K]
+            y_upper, y_lower = upper_points[..., 1], lower_points[..., 1]
             M_combined = torch.cat([Mx_upper, Mx_lower], dim=0)
             y_combined = torch.cat([y_upper, y_lower], dim=0).unsqueeze(-1)
             solution = torch.linalg.lstsq(M_combined, y_combined, rcond=rcond).solution.squeeze(-1)
@@ -1016,115 +1223,202 @@ class TorchKulfanAirfoil(nn.Module):
             upper_curve = TorchCSTCurve(upper_coeffs, n1=n1, n2=n2, device=target_device)
             lower_curve = TorchCSTCurve(lower_coeffs, n1=n1, n2=n2, device=target_device)
 
-        try:
-            airfoil = cls(
-                upper_surface=upper_curve,
-                lower_surface=lower_curve,
-                device=target_device,
-                name=name,
+        airfoil = cls(
+            upper_surface=upper_curve,
+            lower_surface=lower_curve,
+            device=target_device,
+            name=name,
+        )
+        if repair_negative_thickness:
+            airfoil._force_positive_thickness(
+                upper_points, lower_points,
+                trailing_edge_solution=trailing_edge_solution, rcond=rcond,
+                method=thickness_repair,
             )
-            return airfoil
-        except ValueError as exc:
-            if (not repair_negative_thickness) or (
-                "Negative thickness detected" not in str(exc)
-            ):
-                raise
+        return airfoil
 
-            warnings.warn(
-                "TorchKulfanAirfoil.fit detected negative thickness; applying "
-                "experimental local repair and retrying fit once.",
-                RuntimeWarning,
-            )
-            repaired_upper, repaired_lower = fix_t(
-                upper_points=upper_points,
-                lower_points=lower_points,
-            )
-            return cls.fit(
-                upper_points=repaired_upper,
-                lower_points=repaired_lower,
-                n_coefficients=n_coefficients,
-                use_kulfan_modifiers=use_kulfan_modifiers,
-                trailing_edge_solution=trailing_edge_solution,
-                name=name,
-                n1=n1,
-                n2=n2,
-                device=target_device,
-                rcond=rcond,
-                repair_negative_thickness=False,
-            )
-
-    # !!! Untested !!!
     def _force_positive_thickness(
         self,
-        min_thickness: float = 1e-6,
+        upper_points: Optional[torch.Tensor] = None,
+        lower_points: Optional[torch.Tensor] = None,
         n_points: int = 512,
-        max_iterations: int = 10,
-        locality_sigma: float = 0.02,
+        max_passes: int = 5,
+        locality_sigma: float = 0.3,
+        edge_power: float = 0.4,
         trailing_edge_solution: Literal["fit", "data"] = "data",
+        rcond: Optional[float] = None,
+        method: Literal["local", "constrained"] = "local",
     ) -> None:
-        """Locally repair surface intersections by symmetric, minimal deformation.
+        """Remove negative thickness from fitted airfoils.
 
-        This method samples the current airfoil on a cosine-spaced chord grid,
-        detects the most negative-thickness locations, applies local Gaussian
-        separation bumps (upper +delta/2, lower -delta/2), and refits Kulfan
-        parameters to the repaired point clouds.
+        A least-squares fit can cross its surfaces near a thin trailing edge
+        even when the points it was fitted to do not cross (UIUC ``mh150`` and
+        ``naca63206``: -1e-4 and -3e-4 chord at x > 0.98, after the point repair
+        in ``GADes.KulfanAirfoilDataset``). Only airfoils whose thickness is
+        negative somewhere between the leading and trailing edge (checked on a
+        cosine grid of ``n_points``) are changed; all others keep their
+        parameters exactly.
+
+        1. **Crossing at a closed trailing edge.** Near x=1 the thickness is
+           ``t_te * x + (1 - x) * (a_u[-1] - a_l[-1])``, so with ``t_te = 0``
+           a last upper CST coefficient below the last lower one (a negative
+           wedge angle) crosses the surfaces all the way to x=1. If the data
+           points are given, such airfoils are refitted with
+           ``a_u[-1] = a_l[-1]`` (zero wedge angle). This is the least-squares
+           fit to the data among fits with a non-negative wedge angle: with a
+           single violated linear constraint, the optimum lies on its boundary.
+        2. **Any crossing left.** Sample both fitted surfaces, open the worst
+           crossing with
+           :func:`numfoil.data.repair.repair_negative_thickness_points_torch`
+           (``min_thickness=None``: the most negative thickness t becomes
+           +|t|, with a smooth correction that is zero at the leading and
+           trailing edge; same settings as the point repair in GADes), refit
+           the samples, and repeat at most ``max_passes`` times. This step
+           alone cannot remove a crossing at a closed trailing edge, because
+           its correction vanishes at x=1 faster than the crossing does.
+
+        With ``method="constrained"`` (opt-in) neither step runs. Each crossing
+        airfoil is refitted to its data with the constraint thickness >= 0, by
+        `least_squares_without_crossing` on
+        :meth:`_least_squares_system`, :meth:`thickness_rows` and
+        :meth:`wedge_row`, checked at 4001 cosine-spaced x plus 400 points
+        close to x=1. The result is the least-squares fit to the data that
+        does not cross. For a crossing caused by a negative wedge it is the
+        zero-wedge fit of step 1; for a crossing elsewhere it adds the fewest
+        thickness constraints needed, instead of a correction field.
 
         Args:
-            min_thickness (float): Required lower bound on thickness.
-            n_points (int): Number of chordwise sample points.
-            max_iterations (int): Max local correction passes in point-space.
-            locality_sigma (float): Gaussian width in chord fraction.
+            upper_points (torch.Tensor, optional): Data the airfoils were
+                fitted to, ``[B, N, 2]``. Needed for step 1.
+            lower_points (torch.Tensor, optional): Same, lower surface.
+            n_points (int): Number of cosine-spaced chordwise samples.
+            max_passes (int): Maximum repair-and-refit passes in step 2.
+            locality_sigma (float): Gaussian width of the correction (chord).
+            edge_power (float): Sharpness of the leading/trailing-edge tapers.
             trailing_edge_solution (Literal["fit", "data"]): TE handling for refit.
+            rcond (float, optional): Cutoff for least squares in the refits.
+            method (Literal["local", "constrained"]): Steps 1 and 2 (default),
+                or the constrained least-squares refit, which needs the data
+                points and ``trailing_edge_solution="data"``.
 
         Returns:
-            None. Updates this instance in-place.
-
-        Notes:
-            - Locality is enforced by Gaussian bumps centered at worst overlap.
-            - Bumps are multiplied by x(1-x) to avoid perturbing LE/TE endpoints.
-            - Refit is performed once after point-space repair.
+            None. Updates this instance in place.
         """
-        if min_thickness < 0:
-            raise ValueError("min_thickness must be >= 0.")
-
+        if method not in ("local", "constrained"):
+            raise ValueError(f"Invalid method: {method}. Must be 'local' or 'constrained'.")
+        if method == "constrained" and (upper_points is None or lower_points is None):
+            raise ValueError('method="constrained" needs the data points.')
+        if method == "constrained" and trailing_edge_solution != "data":
+            raise ValueError('method="constrained" needs trailing_edge_solution="data".')
         dtype = self.upper_surface.coefficients.dtype
-
-        # beta = torch.linspace(0.0, torch.pi, n_points, device=self.device, dtype=dtype)
-        # x = 0.5 * (1.0 - torch.cos(beta))  # cosine spacing in [0, 1]
-        x = torch.as_tensor(cosine_spacing(0, 1, n_points))
-
-        y_u, y_l = self.forward(x)
-        if y_u.ndim == 1:
-            y_u = y_u.unsqueeze(0)
-            y_l = y_l.unsqueeze(0)
-
-        x_b = x.unsqueeze(0).expand(y_u.shape[0], -1)
-        upper_points = torch.stack([x_b, y_u], dim=-1)
-        lower_points = torch.stack([x_b, y_l], dim=-1)
-        upper_points, lower_points = fix_t(
-            upper_points=upper_points,
-            lower_points=lower_points,
-            min_thickness=min_thickness,
-            max_iterations=max_iterations,
-            locality_sigma=locality_sigma,
-            weighting="edge_anchored",
-        )
-
-        repaired = type(self).fit(
-            upper_points=upper_points,
-            lower_points=lower_points,
+        x = torch.as_tensor(cosine_spacing(0, 1, n_points), dtype=dtype, device=self.device)
+        n1 = float(getattr(self.upper_surface, "n1", 0.5))
+        n2 = float(getattr(self.upper_surface, "n2", 1.0))
+        names = self.name if isinstance(self.name, list) else [self.name] * self.batch_size
+        fit_kwargs = dict(
             n_coefficients=self.upper_surface.coefficients.shape[-1],
             use_kulfan_modifiers=True,
             trailing_edge_solution=trailing_edge_solution,
-            name=self.name,
-            n1=float(getattr(self.upper_surface, "n1", 0.5)),
-            n2=float(getattr(self.upper_surface, "n2", 1.0)),
+            n1=n1,
+            n2=n2,
             device=self.device,
+            rcond=rcond,
             repair_negative_thickness=False,
         )
 
-        self.upper_surface = repaired.upper_surface
-        self.lower_surface = repaired.lower_surface
+        def negative() -> torch.Tensor:
+            thickness = self.thickness_at(x).reshape(-1, n_points)
+            return torch.where(thickness[:, 1:-1].amin(dim=-1) < 0)[0]
+
+        def replace(idx: torch.Tensor, refit: "TorchKulfanAirfoil") -> None:
+            params = self.parameters.reshape(self.batch_size, -1).clone()
+            params[idx] = refit.parameters.reshape(len(idx), -1).to(params.dtype)
+            new = type(self).from_tensor(
+                params if self.is_batched else params.squeeze(0),
+                name=self.name, n1=n1, n2=n2, device=self.device,
+            )
+            self.upper_surface = new.upper_surface
+            self.lower_surface = new.lower_surface
+
+        bad = negative()
+        if len(bad) == 0:
+            return
+        repaired = bad.tolist()
+
+        if method == "constrained":
+            n_coefficients = fit_kwargs["n_coefficients"]
+            eps = torch.finfo(dtype).eps
+            x_check = np.unique(np.concatenate(
+                [cosine_spacing(0, 1, 4001), 1.0 - np.logspace(-6, -2, 400)]
+            ))[1:-1]  # without the leading and trailing edge points
+            T, x_te = type(self).thickness_rows(x_check, 1.0, n_coefficients, n1, n2)  # t0 = t_te * x
+            params = []
+            for i in repaired:
+                M, y, te_thickness = type(self)._least_squares_system(
+                    upper_points[i:i + 1].to(torch.float64), lower_points[i:i + 1].to(torch.float64),
+                    n_coefficients, n1, n2, "data",
+                )
+                te_thickness = float(te_thickness.reshape(-1)[0])
+                c, _ = type(self).least_squares_without_crossing(
+                    M[0].cpu().numpy(), y[0, :, 0].cpu().numpy(), T, te_thickness * x_te,
+                    wedge_row=type(self).wedge_row(n_coefficients) if te_thickness == 0.0 else None,
+                )
+                # first coefficient on either side clamped, as in fit
+                c[0], c[n_coefficients] = max(c[0], eps), min(c[n_coefficients], -eps)
+                params.append(np.append(c, te_thickness))
+            replace(bad, type(self).from_tensor(
+                torch.tensor(np.array(params), dtype=dtype, device=self.device),
+                n1=n1, n2=n2, device=self.device,
+            ))
+            bad = negative()
+            max_passes = 0  # no local passes after the constrained refit
+
+        # Step 1: negative trailing-edge wedge angle -> refit the data with zero wedge.
+        if method == "local" and upper_points is not None and lower_points is not None:
+            a_u = self.upper_surface.coefficients.reshape(self.batch_size, -1)[bad, -1]
+            a_l = self.lower_surface.coefficients.reshape(self.batch_size, -1)[bad, -1]
+            wedge = bad[a_u < a_l]
+            if len(wedge):
+                replace(wedge, type(self).fit(
+                    upper_points=upper_points[wedge],
+                    lower_points=lower_points[wedge],
+                    zero_te_wedge=True,
+                    **fit_kwargs,
+                ))
+                bad = negative()
+
+        # Step 2: local repair of the fitted samples and refit.
+        for _ in range(max_passes):
+            if len(bad) == 0:
+                break
+            y_u, y_l = self.forward(x)
+            y_u, y_l = y_u.reshape(-1, n_points)[bad], y_l.reshape(-1, n_points)[bad]
+            x_b = x.expand(len(bad), -1)
+            upper_fixed, lower_fixed = fix_t(
+                upper_points=torch.stack([x_b, y_u], dim=-1),
+                lower_points=torch.stack([x_b, y_l], dim=-1),
+                min_thickness=None,
+                weighting="edge_anchored",
+                locality_sigma=locality_sigma,
+                edge_power=edge_power,
+            )
+            replace(bad, type(self).fit(
+                upper_points=upper_fixed, lower_points=lower_fixed, **fit_kwargs
+            ))
+            bad = negative()
+
+        label = ", ".join(str(names[i] if names[i] is not None else i) for i in repaired)
+        warnings.warn(
+            f"TorchKulfanAirfoil.fit: negative thickness in {len(repaired)} fitted "
+            f"airfoil(s) ({label}); repaired and refitted.",
+            RuntimeWarning,
+        )
+        if len(bad):
+            label = ", ".join(str(names[i] if names[i] is not None else i) for i in bad.tolist())
+            warnings.warn(
+                f"TorchKulfanAirfoil.fit: negative thickness left after repair in: {label}.",
+                RuntimeWarning,
+            )
 
 
 class TorchPARSECAirfoil(nn.Module):

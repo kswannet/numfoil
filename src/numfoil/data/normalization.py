@@ -3,7 +3,6 @@ import scipy.interpolate as si
 import scipy.optimize as opt
 import os
 
-from typing import Tuple
 from tqdm import tqdm
 
 import matplotlib.pyplot as plt
@@ -11,7 +10,13 @@ from mpl_toolkits.axes_grid1.inset_locator import zoomed_inset_axes, mark_inset
 
 from ..geometry.spline import BSpline2D
 from ..geometry.geom2d import Point2D, Geom2D
-from .repair import remove_consecutive_duplicates, fill_data_gaps
+from .repair import (
+    remove_consecutive_duplicates,
+    fill_data_gaps,
+    fix_trailing_edge,
+    force_trailing_edge_at_x1,
+    trailing_edge_key_locations,
+)
 
 
 class AirfoilNormalizer:
@@ -28,7 +33,16 @@ class AirfoilNormalizer:
     this process is messy, trying to deal with all the different edge cases, and
     is far from flawless. But it kinda works. There are probably better ways to
     deal with this, but those are outside my capabilities.
+
+    The full workflow, every repair case with example airfoils, and figures
+    are documented in ``docs/airfoil_repair.md``.
     """
+    # The trailing-edge repair functions live in ``numfoil.data.repair``.
+    # These aliases keep the old names working (scripts, notebooks).
+    fix_trailing_edge = staticmethod(fix_trailing_edge)
+    force_trailing_edge_at_x1 = staticmethod(force_trailing_edge_at_x1)
+    _get_key_locations = staticmethod(trailing_edge_key_locations)
+
     @classmethod
     def normalize_points(cls, points: np.ndarray) -> np.ndarray:
         """Normalizes raw airfoil coordinate data points.
@@ -48,7 +62,9 @@ class AirfoilNormalizer:
         # breakpoint() # ! reconsider... please...
         if points.ndim != 2 or points.shape[-1] != 2:
             raise ValueError("Input points must be a 2D array with shape (N, 2).")
-        points_temp = fill_data_gaps(points)
+        # same preprocessing as normalized_bspline (steps 2-3), otherwise
+        # splprep fails on files like eh3012 (identical consecutive points)
+        points_temp = fill_data_gaps(remove_consecutive_duplicates(points))
         spline = cls.fix_trailing_edge(BSpline2D(points_temp))
         leading_edge, trailing_edge, _ = cls.find_leading_trailing_edges(spline)
         scale, translation, rotation = cls.compute_normalization_transformation(leading_edge, trailing_edge)
@@ -57,6 +73,39 @@ class AirfoilNormalizer:
     @classmethod
     def normalized_bspline(cls, data: np.ndarray | BSpline2D) -> BSpline2D:
         """Normalizes airfoil data and returns it as a BSpline2D object.
+
+        This is the path every airfoil takes (``BsplineAirfoil.from_file`` ->
+        ``from_coordinate_array`` -> here). Steps, with the defect each one
+        repairs (details and figures in ``docs/airfoil_repair.md``):
+
+        1. Input: raw coordinates in Selig order (trailing edge -> upper
+           surface -> nose -> lower surface -> trailing edge), as parsed by
+           ``AirfoilDataFile.points``.
+        2. ``repair.remove_consecutive_duplicates``: points at exactly the
+           same x. Keeps a blunt nose drawn with one point per surface whole
+           (``eiffel10``, ``e297``), keeps the nose point of a fold
+           (``eh3012``), removes exact duplicates (``fxlv152``) and drops
+           artificial closure points at the array ends.
+        3. ``repair.fill_data_gaps``: x-gaps larger than 0.15 get
+           pchip-interpolated points (``b707b``).
+        4. ``BSpline2D``: cubic spline through every point (``splprep``,
+           s=0).
+        5. ``repair.fix_trailing_edge``: spline overshoot at the trailing
+           edge caused by artificial closure points or clustered points
+           (``fx69274``, ``bw050209``, ``ah81k144wfKlappe``, ``dbln526``),
+           then ``repair.force_trailing_edge_at_x1(target="xmax")`` extends
+           a shorter surface to the same x (``ag04``, ``tsagi_r3a``).
+        6. Normalize (``normalize_spline``): trailing edge = midpoint of the
+           two ends, leading edge = point farthest from it; the control
+           points are scaled, rotated and translated so the chord runs from
+           (0, 0) to (1, 0). A B-spline transforms with its control points,
+           so the curve is transformed exactly.
+        7. ``repair.force_trailing_edge_at_x1(target="1")``: ends at x=1
+           exactly, gap split symmetrically, control points clamped to
+           x <= 1 (``ah93w480b_unaltered``).
+
+        Note: ``spline.points`` keeps the raw input points of step 4; only
+        the control points (``spline.spline[1]``) are normalized.
 
         Args:
             data (np.ndarray | BSpline2D):
@@ -73,9 +122,9 @@ class AirfoilNormalizer:
                 raise ValueError(
                     "Input points must be a 2D array with shape (N, 2)"
                 )
-            points = remove_consecutive_duplicates(data)
-            points = fill_data_gaps(points)
-            data = BSpline2D(points)
+            points = remove_consecutive_duplicates(data)  # step 2
+            points = fill_data_gaps(points)                # step 3
+            data = BSpline2D(points)                       # step 4
 
         if not isinstance(data, BSpline2D):
             raise TypeError("Input must be a numpy array or BSpline2D.")
@@ -84,17 +133,23 @@ class AirfoilNormalizer:
 
     @classmethod
     def normalize_spline(cls, spline: BSpline2D) -> BSpline2D:
-        """Normalizes a BSpline2D airfoil spline.
+        """Normalizes a BSpline2D airfoil spline (steps 5-7 of
+        ``normalized_bspline``).
+
+        The trailing edge is repaired first because steps 6 and 7 depend on
+        it: the trailing edge is the midpoint of the two spline ends, and the
+        leading edge is the point farthest from it. An overshooting or
+        incomplete trailing edge would tilt and scale the whole airfoil.
 
         Args:
             spline (BSpline2D): The airfoil spline to be normalized.
         Returns:
             BSpline2D: The normalized airfoil spline with transformation metadata.
         """
-        # first fix potential trailing edge issues
+        # step 5: first fix potential trailing edge issues
         spline = cls.fix_trailing_edge(spline)
 
-        # get the transformation parameters
+        # step 6: get the transformation parameters
         leading_edge, trailing_edge, u_leading_edge = cls.find_leading_trailing_edges(spline)
         scale, translation, rotation = cls.compute_normalization_transformation(leading_edge, trailing_edge)
 
@@ -103,10 +158,12 @@ class AirfoilNormalizer:
             spline.spline[1], scale, translation, rotation
         )
 
-        # ensure the trailing edge is correct after rotation
+        # step 7: ensure the trailing edge is correct after rotation
         spline = cls.force_trailing_edge_at_x1(spline, target="1")
 
-        # recompute
+        # recompute: step 7 moved the end points, so the trailing edge and the
+        # leading edge (farthest point from it) can shift slightly (up to
+        # 3e-4 for ua79sff); the stored values describe the final curve
         leading_edge, trailing_edge, u_leading_edge = cls.find_leading_trailing_edges(spline)
 
         # append additional information
@@ -154,235 +211,47 @@ class AirfoilNormalizer:
         return points[(points[:, 0] >= 0) & (points[:, 0] <= 1)]
 
     @classmethod
-    def _get_key_locations(cls, spline: BSpline2D) -> Tuple[Point2D, Point2D]:
-        """find the endpoints and most aft points on the airfoil spline.
-
-        Args:
-            spline (BSpline2D): The spline object representing the airfoil.
-
-        Returns:
-            tuple[Point2D, Point2D, Point2D, Point2D]:
-                The start and end control points of the spline, and the most
-                aft points on the upper and lower surfaces.
-        """
-        upper_search_result = opt.minimize(
-            lambda u: -spline.evaluate_at(u).x,
-            # lambda u: -np.linalg.norm(spline.evaluate_at(u).x),
-            0,  # search on upper surface (starting from the start of the spline)
-            bounds=[(0, 1)],
-            method="SLSQP",
-        )
-        lower_search_result = opt.minimize(
-            lambda u: -spline.evaluate_at(u).x,
-            # lambda u: -np.linalg.norm(spline.evaluate_at(u).x),
-            1,  # search on lower surface (starting form the end of the spline)
-            bounds=[(0, 1)],
-            method="SLSQP",
-        )
-
-        if not upper_search_result.success or not lower_search_result.success:
-            raise RuntimeError(
-                "Failed to find aft most spline points. \n" +
-                "Search on upper surface: \n" +
-                f"{str(upper_search_result)} \n" +
-                "Search on lower surface: \n" +
-                f"{str(lower_search_result)}"
-            )
-
-        # Verify spline endpoint consistency (control points should match evaluation)
-        assert np.allclose(spline.evaluate_at(0), spline.control_points[0], rtol=0), \
-            "The first control point does not coincide with u=0."
-        assert np.allclose(spline.evaluate_at(1), spline.control_points[-1], rtol=0), \
-            "The last control point does not coincide with u=1."
-
-        # extract key points
-        spline_start = spline.control_points[0]#.round(7).view(Point2D)
-        spline_end = spline.control_points[-1]#.round(7).view(Point2D)
-        upper_aft_pt = spline.evaluate_at(upper_search_result.x[0])#.round(7).view(Point2D)
-        lower_aft_pt = spline.evaluate_at(lower_search_result.x[0])#.round(7).view(Point2D)
-        return spline_start, spline_end, upper_aft_pt, lower_aft_pt
-
-    @classmethod
     def _trailing_edge(cls, spline: BSpline2D,) -> tuple[np.ndarray, np.ndarray]:
         """The simplest possible trailing edge finder: midpoint of endpoints.
         This assumes `fix_trailing_edge()` has already been called."""
         return 0.5 * (spline.evaluate_at(0) + spline.evaluate_at(1))
 
-    @classmethod
-    def fix_trailing_edge(cls, spline: BSpline2D,) -> tuple[np.ndarray, np.ndarray]:
-        """Finds the trailing edge of the airfoil splines with problematic data.
+    @staticmethod
+    def plot_te_debug(
+        spline: BSpline2D,
+        save_path: str = "te_debug",
+        title: str = "Trailing Edge Debugging",
+    ) -> plt.Figure:
+        """Plot an airfoil spline with zooms on its leading and trailing edge.
 
-        This method accounts for airfoil data in the following cases:
+        Shows the spline, its input points, the spline start and end, the
+        most aft point found from each end (as in
+        ``repair.trailing_edge_key_locations``), the selected trailing edge
+        (midpoint of the ends) and leading edge (farthest point from it), and
+        the control polygon near the trailing edge. A most aft point that is
+        not at the spline end means the spline overshoots and turns back.
 
-        1. Well-defined closed TE: Upper and lower surfaces meet at same point
-        2. Incomplete data: One surface extends further aft than the other
-        3. Overshoot with symmetric TE: Spline overshoots then doubles back
-        4. Complex malformation: Asymmetric overshoots or other geometric issues
+        Typical use, to see what the repair does to a new airfoil::
 
-        Detection Strategy:
-        - Use optimization to find maximum x-coordinates from both spline ends
-        - Compare optimization results with spline endpoints
-        - Classify case based on geometric relationships
-        - Apply appropriate correction strategy
+            pts = AirfoilDataFile("my_airfoil.dat").points
+            raw = BSpline2D(fill_data_gaps(remove_consecutive_duplicates(pts)))
+            AirfoilNormalizer.plot_te_debug(raw, "before.png")
+            AirfoilNormalizer.plot_te_debug(fix_trailing_edge(raw), "after.png")
+
+        Note: ``spline.points`` are plotted as they are. For a spline that
+        went through ``normalize_spline`` they are still the raw,
+        un-normalized input points, so plot splines from before step 6.
 
         Args:
-            spline (BSpline2D): The spline object representing the airfoil.
-            find_trailing_edge (bool): Whether to solve for the trailing edge.
+            spline (BSpline2D): The spline to plot.
+            save_path (str): Output file. The format follows the extension;
+                without an extension the figure is saved as PDF.
+            title (str): Title of the middle (full airfoil) panel.
 
         Returns:
-            tuple[np.ndarray, np.ndarray]:
-                The trailing edge point and the parameter ``u`` at which it
-                occurs.
-
-        Note:
-            Use np.isclose to avoid floating point issues.
-            This is some janky a** code. It works (for now, I think, hard to
-            tell whether there is some other stupid edgecase), but at what cost.
-            Set method to slsqp because default one fails too often.
-            Edit: it did in fact not work 100% of the time. Tried to fix again.
-
+            The figure and the axes (leading-edge zoom, full, trailing-edge zoom).
         """
-        # # **Simple Case**: Skip detection
-        # if not find_trailing_edge:
-        #     # endpoints define trailing edge after forcing x-alignment
-        #     spline = cls.force_trailing_edge_at_x1(spline, target="xmax")
-        #     trailing_edge = 0.5 * (spline.evaluate_at(0) + spline.evaluate_at(1))
-        #     return trailing_edge
-
-        # **Core Detection**: Find maximum x-coordinates from both spline ends
-        (
-            spline_start,
-            spline_end,
-            upper_aft_pt,
-            lower_aft_pt,
-        ) = cls._get_key_locations(spline)
-
-        # **Case 1: Well-defined or incomplete trailing edge**
-        """If the found max x locations coincide with the spline end points,
-        no funky stuff going on, at most the trailing edge is missing data:"""
-        if np.allclose(upper_aft_pt, spline_start, rtol=0) and np.allclose(lower_aft_pt, spline_end, rtol=0):
-
-            # **Sub-case 1a: Endpoints have same x-coordinate**
-            if np.isclose(spline_start.x, spline_end.x, rtol=0):
-                """If the spline endpoints have the same x-coordinate, all is
-                good in the world, the trailing edge is assumed to be at the
-                midpoint between the start and end points of the spline."""
-                pass
-
-            # **Sub-case 1b: Endpoints have different x-coordinates**
-            else:
-                """If the spline endpoints don't have matching x-coordinates,
-                the data is incomplete, and the trailing edge is assumed to
-                be at the maximum x-value found, while the other side is
-                missing (a) datapoint(s). As a dirty fix, the spline is
-                extended to x=1 by translating the respective endpoint."""
-                # # first fix the trailing edge
-                # spline = cls.force_trailing_edge_at_x1(spline, target="xmax")
-                # # at this point, the trailing edge should be fine, but imma
-                # # check anyway because trust isssues
-                # assert np.allclose(spline.evaluate_at(0)[0], spline.evaluate_at(1)[0], rtol=0), \
-                #     "trailing edge does not match for upper and lower surface."
-                pass  # ! force_trailing_edge_at_x1 always called before final return
-
-        # **Case 2: Overshoot with symmetric trailing edge**
-        # ! this case might be redundant now, already covered in case 3
-        # Maximum x-points are found interior to the spline (not at endpoints)
-        # but show symmetric geometric properties indicating a well-defined TE
-        elif (upper_aft_pt.x > 1.0 and lower_aft_pt.x > 1.0                         # Both sides overshoot x=1
-            and np.isclose(upper_aft_pt.x, lower_aft_pt.x, rtol=1e-3, atol=1e-3)    # Approx same x for most aft points
-            and np.isclose(upper_aft_pt.y, -lower_aft_pt.y, rtol=1e-3, atol=1e-3)   # Approx symmetric y-coordinates
-            and np.allclose(spline_start, spline_end, rtol=1e-4, atol=1e-5)  # Spline Endpoints match
-            and np.allclose(spline_start, np.array([1.0, 0.0]), rtol=1e-4, atol=1e-4)  # spline ends at (1,0)
-            ):
-            """This pattern occurs (or should) when:
-            - Original airfoil had open trailing edge [x=1, y_upper] and [x=1, y_lower]
-            - Manual point was added in between: [x=1, y=0] (duplicated on both sides)
-            - This creates a triple point at the trailing edge, data looks like:
-                [ [1, 0], [1, y_upper], ..., [1, y_lower], [1, 0] ]
-            - Spline tries to pass through both points on either side,
-                causing the spline to overshoot x=1
-            - Spline travels past x=1, then doubles back to reach the (suspect
-              manually) defined endpoint
-
-            The symmetric max points indicate the overshoot peak, but the true
-            trailing edge is at the spline endpoints where the surfaces
-            converge.
-
-            Example airfoil: fx69274
-            """
-            # In theory this should always be the case now,
-            # but again, trust issues, so still checking again...
-            if np.isclose(spline.points.x[0], spline.points.x[1], rtol=1e-3, atol=1e-3) \
-                and np.isclose(spline.points.x[-1], spline.points.x[-2], rtol=1e-3, atol=1e-3):
-                # Now get rid of the problematic point that should never have
-                # been there in the first place...
-                spline = BSpline2D(spline.points[1:-1])
-            else:
-                breakpoint() # investigate further if this happens
-                raise RuntimeError(
-                    "Unexpected spline endpoint configuration detected."
-                )
-
-        # **Case 3: Asymmetric overshoot, or anything else**
-        else:
-            """This handles:
-            1. Asymmetric overshoot: One side overshoots (more than the other)
-                - example: ah81k144wfKlappe
-            2. Symmetric overshoot that didn't match the tolerances in Case 2
-                This step might make the previous case redundant, but oh well,
-                better safe than sorry
-            3. Everything else
-
-            Strategy: Remove overshooting endpoints and potentially insert
-            cut-off points where the spline begins to overshoot beyond the
-            natural trailing edge.
-
-            Note:
-                This is a destructive operation and may remove valid data!
-                Initially, only points on the overshooting side were removed
-                (commented out), but switched to removing points on both sides
-                as the yields cleaner results overall.
-            """
-            # * First try a gentle nudge is the overshoot is small
-            if max(upper_aft_pt.x, lower_aft_pt.x) - 1.0 < 1e-4:
-                ctrl_pts = spline.control_points.copy()
-                ctrl_pts[ctrl_pts.x - 1e-8 > 1.0, 0] = 0.9995
-                spline.control_points = ctrl_pts
-
-            (  # recalculate key locations
-                spline_start,
-                spline_end,
-                upper_aft_pt,
-                lower_aft_pt,
-            ) = cls._get_key_locations(spline)
-
-            # * if not fixed yet, start removing points
-            while not (
-                np.allclose(upper_aft_pt, spline_start, rtol=0)
-                and np.allclose(lower_aft_pt, spline_end, rtol=0)
-            ):
-                points = spline.points.copy()
-                # * Remove points on the overshooting side only
-                # if not np.all(upper_aft_pt == spline_start):    # upper aft point not at start (overshoot)
-                #     points = points[1:]                         # remove first point
-                # if not np.all(lower_aft_pt == spline_end):      # lower aft point not at end (overshoot)
-                #     points = points[:-1]                        # remove last point
-                # * remove points on both sides
-                spline = BSpline2D(points[1:-1])                  # rebuild spline
-                (
-                    spline_start,
-                    spline_end,
-                    upper_aft_pt,
-                    lower_aft_pt,
-                ) = cls._get_key_locations(spline)
-
-        spline = cls.force_trailing_edge_at_x1(spline, target="xmax")
-        return spline
-
-
-    @staticmethod
-    def plot_te_debug(spline: BSpline2D, save_path: str = "te_debug") -> plt.Figure:
-        res1 = opt.minimize(lambda u: -np.linalg.norm(spline.evaluate_at(u).x), 0, bounds=[(0, 1)], method="SLSQP")
+        res1 =opt.minimize(lambda u: -np.linalg.norm(spline.evaluate_at(u).x), 0, bounds=[(0, 1)], method="SLSQP")
         res2 = opt.minimize(lambda u: -np.linalg.norm(spline.evaluate_at(u).x), 1, bounds=[(0, 1)], method="SLSQP")
         # res1 = opt.minimize(lambda u: -spline.evaluate_at(u)[0][0], 0, bounds=[(0, 1)])
         # res2 = opt.minimize(lambda u: -spline.evaluate_at(u)[0][0], 1, bounds=[(0, 1)])
@@ -422,7 +291,7 @@ class AirfoilNormalizer:
         ax.plot(*trailing_edge, 'rx')#, label="trailing edge")
         # ax.plot(*spline.control_points.T, 'go-', markersize=4, label="control points")
 
-        ax.set_title("Trailing Edge Debugging")
+        ax.set_title(title)
         ax.set_xlabel("x/c")
         ax.set_ylabel("y/c")
         ax.axis("equal")
@@ -482,147 +351,10 @@ class AirfoilNormalizer:
 
         # --- Save ---
         fig.tight_layout()
-        fig.savefig(save_path, transparent=False, format="pdf")
+        # format follows the file extension; PDF if there is none
+        file_format = os.path.splitext(save_path)[1].lstrip(".") or "pdf"
+        fig.savefig(save_path, transparent=False, format=file_format)
         return fig, (ax_le_zoom, ax, ax_te_zoom)
-
-    @staticmethod
-    def force_trailing_edge_at_x1(spline: BSpline2D, target: str = "xmax"):
-        """
-        Forces the trailing edge of the spline to be at x=1. This is done by
-        adjusting the last control point to match the x-coordinate of the
-        trailing edge point, which is assumed to be at the end of the spline.
-        Args:
-            curve (BSpline2D): The spline object representing the airfoil.
-            target (str): The target x-coordinate for the trailing edge.
-                - "xmax" to force the trailing edge at the maximum x found
-                - "1" to force trailing edge at x=1.0
-        Returns:
-            BSpline2D: The adjusted spline with the trailing edge at the target
-                x location.
-        """
-        if not target in ["xmax", "1"]:
-            raise ValueError(
-                f"Unknown target for trailing edge: {target}. " +
-                "Must be either 'xmax' or '1'."
-            )
-        if not np.allclose(spline.evaluate_at(0), spline.control_points[0], rtol=0):
-            raise ValueError(
-                f"The first control point, ({spline.control_points[0]}), does not coincide with u=0."
-            )
-        if not np.allclose(spline.evaluate_at(1), spline.control_points[-1], rtol=0):
-            raise ValueError(
-                f"The last control point, ({spline.control_points[-1]}) does not coincide with u=1."
-            )
-
-        spline_start, spline_end = spline.control_points[0], spline.control_points[-1]
-        # get the target x-coordinate for the trailing edge:
-        # match target:
-        #     case "xmax":
-        #         x_trailing_edge = max(spline_start.x, spline_end.x)
-        #     case "1":
-        #         x_trailing_edge = 1.0
-
-        # can't use match-case because of autoformatter incompatibility
-        # change back later, but for now autoformatter is more useful
-        if target == "xmax":
-            x_trailing_edge = max(spline_start.x, spline_end.x)
-        elif target == "1":
-            x_trailing_edge = 1.0
-        else:
-            raise ValueError(
-                f"Unknown target for trailing edge: {target}. " +
-                "Must be either 'xmax' or '1'."
-            )
-
-        # if the spline represents either the top or bottom side of an airfoil,
-        # the first control point is at the leading edge, and should never be
-        # adjusted. Setting it to match the target will ensure it is skipped.
-        # - might be redundant
-        # if spline_start.x == 0.0:
-        #     spline_start = Point2D([x_trailing_edge, spline_start.y])
-        #     assert spline_start.x == x_trailing_edge, \
-        #         "Failed to overwrite start point"
-
-        # If the spline already ends at the target trailing edge x-coordinate,
-        # AND if the first control point is also at that same target (forming
-        # nice loop), OR the spline starts in the origin (one side of the
-        # airfoil), then the spline is assumed to be already complete.
-        if spline_end.x == x_trailing_edge:                                 # last point already at target
-            if spline_start.x == x_trailing_edge or spline_start.x == 0.0:  # first point also at target
-                # no adjustments needed
-                return spline
-
-        # if the spline endpoints dont have matching x-coordinates,
-        # the spline is incomplete, and the trailing edge is assumed to be
-        # at the maximum x-value found, while the other side is missing data.
-        # if abs(spline_start.x - spline_end.x) > 1e-6:
-
-        adjusted_control_points = spline.control_points.copy()  # avoid modifying the original control points in place
-        # check if first control point needs adjustment
-        if spline_start.x != x_trailing_edge and spline_start.x != 0.0:
-            # move the first control point along direction from point 1 to point
-            # 0 to match the target x-coordinate.
-            # IMPORTANT!!! on the top side, the curve is defined
-            # backwards in selig format (from trailing to leading edge)
-
-            direction = adjusted_control_points[0] - adjusted_control_points[1]             # vector from point 1 to point 0
-            magnitude = (x_trailing_edge - adjusted_control_points[0].x) / direction[0]     # scaling factor to reach target x
-            adjusted_control_points[0] += magnitude * direction
-
-            # if the surfaces overlap after adjustment, meaning the upper point
-            # was moved down too much, it is moved back up to match the lower
-            # surface, keeping the x-coordinate the same.
-            if adjusted_control_points[0].y < adjusted_control_points[-1].y:
-                adjusted_control_points[0][1] = adjusted_control_points[-1][1]
-
-        # check if last control point needs adjustment
-        if spline_end.x != x_trailing_edge:
-            # move the last control point along direction from point -2 to
-            # point -1 to match the target x-coordinate.
-            direction = adjusted_control_points[-1] - adjusted_control_points[-2]
-            magnitude = (x_trailing_edge - adjusted_control_points[-1].x) / direction[0]
-            adjusted_control_points[-1] += magnitude * direction
-
-            # if the surfaces overlap after adjustment, the adjusted control
-            # point is moved to the trailing edge point.
-            if adjusted_control_points[-1].y > adjusted_control_points[0].y:
-                adjusted_control_points[-1][1] = adjusted_control_points[0][1]
-
-        # Finally, if the output should be a normalized spline, it is assumed
-        # tne provided spline was already normalized. Following the potential
-        # adjustemts above, the trailing edge is forced to be mirrored.
-        # This is only done if the target is 1, and if the spline does not
-        # start at the leading edge.
-        if x_trailing_edge == 1.0 and target == "1" and spline_start.x != 0.0:
-            gap = adjusted_control_points[0].y - adjusted_control_points[-1].y
-            adjusted_control_points[0][1] = 0.5 * gap
-            adjusted_control_points[-1][1] = - 0.5 * gap
-            #! if any control points exceed x=1 after adjustment, set them to 1
-            #! this is a really dirty fix, only as last resort
-            adjusted_control_points[adjusted_control_points.x > 1.0, 0] = 0.9995  # not exactly 1 to avoid a problem, but I forgot what problem
-
-        spline.control_points = adjusted_control_points
-
-        # verify that the adjustement worked
-        assert spline.control_points[-1].x == x_trailing_edge, \
-            f"The last control points do not have the required x-coordinate after adjustment:\n" + \
-            f"Last: {spline.control_points[-1]} instead of x={x_trailing_edge}."
-
-        if spline_start.x != 0.0:
-            assert spline.control_points[0].x == x_trailing_edge, \
-                f"The first control point does not have have the required x-coordinate after adjustment:\n" + \
-                f"Last: {spline.control_points[0]} instead of x={x_trailing_edge}."
-            if target == "1":
-                assert spline.control_points[0].y == -spline.control_points[-1].y, \
-                    "The first and last control points do not have the same y-coordinate after adjustment. "
-
-        # Also verify that the adjusted control points are valid:
-        assert np.allclose(spline.evaluate_at(0), spline.control_points[0], rtol=1e-4), \
-            "The first control point does not coincide with u=0 after adjustment."
-        assert np.allclose(spline.evaluate_at(1), spline.control_points[-1], rtol=1e-4), \
-            "The last control point does not coincide with u=1 after adjustment."
-
-        return spline
 
     @staticmethod
     def find_leading_edge(spline: BSpline2D, trailing_edge: Point2D) -> tuple[np.ndarray, np.ndarray]:
@@ -672,6 +404,14 @@ class AirfoilNormalizer:
 
     @staticmethod
     def compute_normalization_transformation(leading_edge, trailing_edge):
+        """Transformation that maps the leading edge to (0, 0) and the
+        trailing edge to (1, 0) (step 6): translate by -leading_edge, scale
+        by 1/chord, rotate by minus the chord angle. ``apply_transformation``
+        applies it in that order.
+
+        Returns:
+            tuple: (scale, translation (2, 1), rotation matrix (2, 2)).
+        """
         chord = trailing_edge - leading_edge
         scale = 1.0 / np.linalg.norm(chord)
         translation = -leading_edge[:, np.newaxis]
