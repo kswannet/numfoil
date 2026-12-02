@@ -19,6 +19,13 @@ pip install  git+https://github.com/skilkis/numfoil.git
 
 - [Airfoil repair and normalization](docs/airfoil_repair.md): how coordinate files
   (e.g. UIUC) are cleaned and normalized, with every repair case and examples.
+- [Parameterizations](docs/parameterizations_demo.ipynb): the preprocessing step by
+  step, how to use the B-spline, CST, Kulfan, Bezier and PARSEC airfoils, and their
+  fitting error on all UIUC airfoils.
+- [Bezier fit](docs/bezier_fit_demo.ipynb): damping and free control-point x of the
+  Bezier fit, compared with plain least squares and the former SLSQP fit.
+- [Thickness repair](docs/thickness_repair_demo.ipynb): the negative-thickness repair
+  of the Kulfan fit, old and current approaches compared.
 
 <!-- Un-wrapped URL's below (Mostly for Badges) -->
 [python_badge]: https://img.shields.io/badge/python-3.8-blue.svg
