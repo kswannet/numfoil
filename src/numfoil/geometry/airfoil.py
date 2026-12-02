@@ -14,12 +14,15 @@ from  warnings import warn as warning
 from numfoil.data.datafile import AirfoilDataFile
 from numfoil.data.normalization import AirfoilNormalizer
 from numfoil.util import cosine_spacing, chebyshev_nodes, ensure_1d_vector, selig
+from numfoil.geometry.fitting import equality_constrained_lstsq
 from numfoil.geometry.spline import (
     Curve,
     ParametricCurve,
+    ExplicitCurve,
     BSpline2D,
-    Bezier, SplevCBezier, SplevBezier,
+    Bezier,
     CSTCurve, KulfanModifiedCST, CSTAirfoilSurface,
+    PARSECCurve,
 )
 from .geom2d import (
     GeometricMoments2D,
@@ -38,33 +41,246 @@ EPS = 1e-12
 
 class AirfoilBase(ABC):
     """Abstract Base Class definition of an :py:class:`Airfoil`.
-    ...
+
+    An airfoil consists of two parts:
+
+    - ``surface_curve``: one normalized B-spline through the airfoil data (see
+      ``AirfoilNormalizer.normalized_bspline``). It is used to normalize the
+      data and keeps the input points (``surface_curve.points``). Airfoils that
+      are not made from data, e.g. from parameters, have none.
+    - ``upper_surface`` and ``lower_surface``: the curves of the
+      parameterization (B-spline, Kulfan/CST, Bezier or PARSEC), both running
+      from the leading edge (curve parameter 0) to the trailing edge (1).
+
+    All geometry (surface ordinates, thickness, camber, crests, leading- and
+    trailing-edge quantities, points, plotting) is defined here, on top of the
+    two surface curves, and works for every parameterization: parametric
+    curves (``ParametricCurve``, parameter u) and explicit curves y(x)
+    (``ExplicitCurve``) share the same evaluation and derivative interface.
+    What differs per parameterization is how the curves are obtained from
+    data, `fit`, and the parameter-based constructors of each subclass.
+    Points are returned as ``(x, value)`` and angles in radians.
     """
 
+    def __init__(
+        self,
+        upper_surface: Curve,
+        lower_surface: Curve,
+        surface_curve: Optional[BSpline2D] = None,
+        name: str = "",
+        description: str = "",
+    ):
+        """Initialize an airfoil from its upper and lower surface curves.
+
+        Args:
+            upper_surface (Curve):
+                Upper surface curve of the parameterization, running from the
+                leading edge (curve parameter 0) to the trailing edge (1).
+            lower_surface (Curve):
+                Lower surface curve of the parameterization, same direction.
+            surface_curve (BSpline2D, optional):
+                Normalized B-spline through the airfoil data, keeping the input
+                points. None for airfoils that were not made from data.
+                Defaults to None.
+            name (str):
+                Short airfoil label, usually the filename.
+            description (str):
+                Full name of the airfoil, usually the file header.
+
+        Returns:
+            None: Attributes are stored on the instance.
+        """
+        self._upper_surface = upper_surface
+        self._lower_surface = lower_surface
+        self.surface_curve = surface_curve
+        # the shortened name of the airfoil, usually the filename
+        self.name = name
+        # the full name of the airfoil, usually from the file header
+        self.description = name if description is None else description.replace(' AIRFOIL', '')
+        # the raw input points, set when the airfoil is made from data
+        self.data_points = None
+
+    @classmethod
+    def from_file(
+        cls,
+        filepath: str,
+        normalize: bool = True,
+        **fit_kwargs,
+    ) -> "AirfoilBase":
+        """Returns an airfoil of the calling class from a data file.
+
+        Reads the coordinates with `AirfoilDataFile` and passes them to
+        `from_coordinate_array`, with the filename as name and the header as
+        description.
+
+        Args:
+            filepath (str): path to the data file.
+            normalize (bool): Whether to normalize the points before fitting.
+                Defaults to True. Please, don't change it.
+            **fit_kwargs: Additional arguments for the fitting method of the
+                parameterization (see the `fit` method of the class).
+
+        Returns:
+            AirfoilBase: Airfoil object initialized with data from file.
+        """
+        datafile = AirfoilDataFile(filepath)
+        return cls.from_coordinate_array(
+            datafile.points,
+            name=datafile.filename,
+            description=datafile.header,
+            normalize=normalize,
+            **fit_kwargs,
+        )
+
+    @classmethod
+    def from_coordinate_array(
+        cls,
+        points: np.ndarray,
+        name: str = "",
+        description: str = "",
+        normalize: bool = True,
+        n_points: int = 100,
+        **fit_kwargs,
+    ) -> "AirfoilBase":
+        """Creates an airfoil of the calling class from an array of points.
+
+        Every parameterization goes through the same steps:
+
+        1. The points are turned into the normalized B-spline surface curve
+           (``BsplineAirfoil.from_coordinate_array``, which uses
+           ``AirfoilNormalizer.normalized_bspline``).
+        2. Its upper and lower surfaces are sampled at ``n_points``
+           cosine-spaced x, rounded to 1e-6. These are the same samples GADes
+           ``KulfanAirfoilDataset`` fits the training data to.
+        3. The parameterization is fitted to these samples (`fit`).
+        4. The B-spline surface curve and the input points are kept on the
+           airfoil (``surface_curve``, ``data_points``).
+
+        ``BsplineAirfoil`` overrides this method: its parameterization is the
+        B-spline surface curve itself.
+
+        Args:
+            points (np.ndarray):
+                Array of airfoil coordinate points, shape (n, 2), Selig format.
+            name (str):
+                Name of the airfoil.
+            description (str):
+                Description of the airfoil. (Any additional text)
+            normalize (bool):
+                Whether to normalize the points before fitting.
+                Defaults to True. Keep it True, please.
+            n_points (int):
+                Number of cosine-spaced samples per surface for the fit.
+                Defaults to 100.
+            **fit_kwargs:
+                Additional arguments for the fitting method of the
+                parameterization (see the `fit` method of the class).
+
+        Returns:
+            AirfoilBase: Airfoil object fitted to the input points.
+        """
+        bspline_airfoil = BsplineAirfoil.from_coordinate_array(
+            points, name=name, description=description, normalize=normalize,
+        )
+        x = cosine_spacing(0, 1, num=n_points)
+        airfoil = cls.fit(
+            upper_points=np.column_stack([x, bspline_airfoil.upper_surface_at(x)]).round(6),
+            lower_points=np.column_stack([x, bspline_airfoil.lower_surface_at(x)]).round(6),
+            name=bspline_airfoil.name,
+            description=bspline_airfoil.description,
+            **fit_kwargs,
+        )
+        airfoil.surface_curve = bspline_airfoil.surface_curve
+        airfoil.data_points = np.asarray(points)
+        return airfoil
+
+    @classmethod
+    def fit(
+        cls,
+        upper_points: np.ndarray,
+        lower_points: np.ndarray,
+        name: str = "",
+        description: str = "",
+        **kwargs,
+    ) -> "AirfoilBase":
+        """Fits the parameterization to upper and lower surface points.
+
+        This is the part that differs per parameterization; every subclass
+        implements it with its own options.
+
+        Args:
+            upper_points (np.ndarray): Upper surface points [N_u, 2], from the
+                leading edge to the trailing edge, normalized chord.
+            lower_points (np.ndarray): Lower surface points [N_l, 2], same
+                direction.
+            name (str): Short airfoil label.
+            description (str): Optional long description.
+            **kwargs: Options of the parameterization's fit.
+
+        Returns:
+            AirfoilBase: Fitted airfoil object.
+        """
+        raise NotImplementedError
+
     @property
-    @abstractmethod
     def surface(self):
-        """Returns a parametric surface curve representing the entire airfoil"""
+        """Returns a parametric surface curve representing the entire airfoil.
+
+        Only defined by parameterizations that have one (B-spline: the surface
+        curve itself; Kulfan and PARSEC: a perimeter wrapper around the two
+        explicit curves). All geometry here uses the upper and lower surface
+        curves instead.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} has no single surface curve, "
+            "use upper_surface and lower_surface."
+        )
 
     @property
-    @abstractmethod
-    def upper_surface(self):
-        """Returns the upper surface curve"""
+    def upper_surface(self) -> Curve:
+        """Returns the upper surface curve of the parameterization."""
+        return self._upper_surface
 
     @property
-    @abstractmethod
-    def lower_surface(self):
-        """Returns the lower surface curve"""
+    def lower_surface(self) -> Curve:
+        """Returns the lower surface curve of the parameterization."""
+        return self._lower_surface
 
-    @property
-    @abstractmethod
-    def thickness_distribution(self):
-        """Returns the thickness distribution curve"""
+    @cached_property
+    def camber_line(self) -> ParametricCurve:
+        """Returns the curve object for the camber line of the airfoil.
 
-    @property
-    @abstractmethod
-    def camber_line(self):
-        """Returns the lower surface curve"""
+        The camber line is a B-spline through the midpoints of the upper and
+        lower surface at 200 cosine-spaced x.
+
+        Returns:
+            ParametricCurve : The camber line object of the airfoil.
+        """
+        x = cosine_spacing(0, 1, 200)
+        y_upper = self.upper_surface_at(x)
+        y_lower = self.lower_surface_at(x)
+        y_camber = 0.5 * (y_upper + y_lower)
+        return BSpline2D(
+            np.column_stack([x, y_camber])
+        )
+
+    @cached_property
+    def thickness_distribution(self) -> ParametricCurve:
+        """Returns the thickness distribution of the airfoil.
+
+        The thickness distribution is a B-spline through the distance between
+        the upper and lower surface at 200 cosine-spaced x.
+
+        Returns:
+            ParametricCurve : The thickness distribution object of the airfoil.
+        """
+        x = cosine_spacing(0, 1, 200)
+        y_upper = self.upper_surface_at(x)
+        y_lower = self.lower_surface_at(x)
+        thickness = (y_upper - y_lower)
+        return BSpline2D(
+            np.column_stack([x, thickness])
+        )
 
     @property
     def cambered(self) -> bool:
@@ -72,9 +288,14 @@ class AirfoilBase(ABC):
         raise NotImplementedError
 
     @cached_property
-    def upper_surface_at(self) -> si.PchipInterpolator:
+    def upper_surface_at(self) -> si.PchipInterpolator | ExplicitCurve:
         """Interpolator for upper surface spline.
         Returns upper airfoil ordinates at ``x``.
+
+        An explicit upper surface curve (y(x), e.g. Kulfan or PARSEC) is
+        returned itself, it evaluates the ordinates exactly. For a parametric
+        curve (B-spline, Bezier), the ordinates are interpolated between 200
+        points on the curve.
 
         Usage:
             `obj.upper_surface_at(x: Union[float, np.ndarray]) -> np.ndarray`
@@ -85,6 +306,8 @@ class AirfoilBase(ABC):
         Returns:
             interpolator results: upper surface y ordinate at x.
         """
+        if isinstance(self.upper_surface, ExplicitCurve):
+            return self.upper_surface
         points = self.upper_surface.evaluate_at(
             cosine_spacing(0, 1, num=200)
         )
@@ -102,9 +325,14 @@ class AirfoilBase(ABC):
         return si.PchipInterpolator(x, y, extrapolate=True)
 
     @cached_property
-    def lower_surface_at(self) -> si.PchipInterpolator:
+    def lower_surface_at(self) -> si.PchipInterpolator | ExplicitCurve:
         """Callable interpolator for lower surface spline.
         Returns lower airfoil ordinates at ``x``.
+
+        An explicit lower surface curve (y(x), e.g. Kulfan or PARSEC) is
+        returned itself, it evaluates the ordinates exactly. For a parametric
+        curve (B-spline, Bezier), the ordinates are interpolated between 200
+        points on the curve.
 
         Usage:
             `obj.lower_surface_at(x: Union[float, np.ndarray]) -> np.ndarray`
@@ -115,6 +343,8 @@ class AirfoilBase(ABC):
         Returns:
             float, np.ndarray: lower surface y ordinate at x. (interpolator results)
         """
+        if isinstance(self.lower_surface, ExplicitCurve):
+            return self.lower_surface
         points = self.lower_surface.evaluate_at(
             cosine_spacing(0, 1, num=200)
         )
@@ -236,55 +466,98 @@ class AirfoilBase(ABC):
         return GeometricMoments2D.from_polygon(self.points, max_total_order=4)
 
     @cached_property
-    def leading_edge_radius(self) -> np.ndarray:
-        """Returns the leading edge radius of the airfoil."""
-        return self.surface.radius_at(0.5)
+    def leading_edge_radius(self) -> float:
+        """Returns the leading edge radius of the airfoil.
+
+        Estimated from the curvature of the upper and lower surface just behind
+        the leading edge (curve parameter 1e-8): the inverse of their mean
+        magnitude. For a round nose both curvatures approach 1 / r_le.
+
+        Math:
+            r_le ~ 1 / (0.5 * (|kappa_u| + |kappa_l|))
+
+        Returns:
+            float: Leading edge radius (inf for zero curvature).
+        """
+        kappa = 0.5 * sum(
+            abs(float(np.asarray(curve.curvature_at(1e-8)).reshape(-1)[0]))
+            for curve in (self.upper_surface, self.lower_surface)
+        )
+        return np.inf if kappa < EPS else 1.0 / kappa
 
     @cached_property
-    def upper_crest(self) -> np.ndarray:
-        """Returns the upper crest of the airfoil."""
+    def upper_crest(self) -> Point2D:
+        """Returns the upper crest of the airfoil, the highest point of the
+        upper surface.
+
+        Returns:
+            Point2D: Crest point [x, y].
+        """
         result = opt.minimize(
             lambda u: -self.upper_surface.evaluate_at(u)[0][1], 0.5, bounds=[(0, 1)]
         )
         if not result.success:
             print(result)
             raise RuntimeError("Failed to find upper crest.")
-        return self.upper_surface.evaluate_at(result.x[0])
+        return self.upper_surface.evaluate_at(result.x[0]).reshape(-1)
 
     @cached_property
-    def lower_crest(self) -> np.ndarray:
-        """Returns the upper crest of the airfoil."""
+    def lower_crest(self) -> Point2D:
+        """Returns the lower crest of the airfoil, the lowest point of the
+        lower surface.
+
+        Returns:
+            Point2D: Crest point [x, y].
+        """
         result = opt.minimize(
             lambda u: self.lower_surface.evaluate_at(u)[0][1], 0.5, bounds=[(0, 1)]
         )
         if not result.success:
             print(result)
-            raise RuntimeError("Failed to find upper crest.")
-        return self.surface.evaluate_at(result.x[0])
+            raise RuntimeError("Failed to find lower crest.")
+        return self.lower_surface.evaluate_at(result.x[0]).reshape(-1)
 
     @cached_property
     def upper_crest_curvature(self) -> float:
-        """Returns the curvature of the upper crest."""
-        return self.upper_surface.curvature_at(self.upper_crest[0])
+        """Returns the curvature of the upper surface at its crest.
+
+        The curvature is evaluated at the curve parameter of the crest
+        (``find_u``: u for parametric curves, x for explicit curves).
+
+        Returns:
+            float: Curvature at the upper crest.
+        """
+        u_crest = self.upper_surface.find_u(self.upper_crest)
+        return float(np.asarray(self.upper_surface.curvature_at(u_crest)).reshape(-1)[0])
 
     @cached_property
     def lower_crest_curvature(self) -> float:
-        """Returns the curvature of the lower crest."""
-        return self.lower_surface.curvature_at(self.lower_crest[0])
+        """Returns the curvature of the lower surface at its crest.
+
+        The curvature is evaluated at the curve parameter of the crest
+        (``find_u``: u for parametric curves, x for explicit curves).
+
+        Returns:
+            float: Curvature at the lower crest.
+        """
+        u_crest = self.lower_surface.find_u(self.lower_crest)
+        return float(np.asarray(self.lower_surface.curvature_at(u_crest)).reshape(-1)[0])
 
     @cached_property
-    def trailing_edge(self) -> float:
-        """Returns the trailing edge ordinate of the airfoil."""
+    def trailing_edge(self) -> Point2D:
+        """Returns the trailing edge point of the airfoil, midway between the
+        upper and lower surface ends."""
         return 0.5 * (
-            self.upper_surface.evaluate_at(1.0) + self.lower_surface.evaluate_at(1.0)
+            self.upper_surface.evaluate_at(1.0).reshape(-1)
+            + self.lower_surface.evaluate_at(1.0).reshape(-1)
         )
 
     @cached_property
     def trailing_edge_thickness(self) -> float:
         """Returns the gap between the upper and lower surfaces at the trailing edge."""
-        return np.abs(
+        return float(np.abs(
             self.upper_surface_at(1) - self.lower_surface_at(1)
-        )
+        ))
 
     @cached_property
     def leading_edge(self) -> float:
@@ -295,45 +568,63 @@ class AirfoilBase(ABC):
 
     @cached_property
     def trailing_edge_upper_vector(self) -> np.ndarray:
-        """Upper surface gradient at the trailing edge."""
-        return self.upper_surface.first_deriv_at(1 - EPS).view(Vector2D)
+        """Unit tangent of the upper surface at the trailing edge (pointing aft)."""
+        return np.asarray(self.upper_surface.tangent_at(1 - EPS)).reshape(-1).view(Vector2D)
 
     @cached_property
     def trailing_edge_lower_vector(self) -> np.ndarray:
-        """Lower surface gradient at the trailing edge."""
-        return self.lower_surface.first_deriv_at(1 - EPS).view(Vector2D)
+        """Unit tangent of the lower surface at the trailing edge (pointing aft)."""
+        return np.asarray(self.lower_surface.tangent_at(1 - EPS)).reshape(-1).view(Vector2D)
 
     @cached_property
     def trailing_edge_vector(self) -> np.ndarray:
-        """Vector between the upper and lower surface at the trailing edge."""
-        return self.camber_line.tangent_at(1 - EPS)[0].view(Vector2D)
+        """Unit tangent of the camber line at the trailing edge (pointing aft)."""
+        return np.asarray(self.camber_line.tangent_at(1 - EPS)).reshape(-1).view(Vector2D)
 
     @cached_property
     def leading_edge_vector(self) -> np.ndarray:
-        """Vector between the upper and lower surface at the leading edge."""
-        return self.camber_line.first_deriv_at(0 + EPS).view(Vector2D)
+        """Unit tangent of the camber line at the leading edge (pointing aft)."""
+        return np.asarray(self.camber_line.tangent_at(0 + EPS)).reshape(-1).view(Vector2D)
 
     @cached_property
     def trailing_edge_wedge_angle(self) -> float:
-        """Angle between the upper and lower surface gradients at the trailing edge."""
-        return np.arctan2(
-            self.trailing_edge_upper_vector[1] - self.trailing_edge_lower_vector[1],
-            self.trailing_edge_upper_vector[0] - self.trailing_edge_lower_vector[0],
-        )
+        """Angle between the upper and lower surface at the trailing edge.
+
+        Positive for a normal trailing edge, where the upper surface comes down
+        onto the lower one. Negative when the surfaces cross just before the
+        trailing edge, e.g. a Kulfan fit with a negative wedge (numfoil
+        ``docs/airfoil_repair.md``, case M).
+
+        Math:
+            gamma_te = angle(t_lower) - angle(t_upper)
+
+        Returns:
+            float: Trailing edge wedge angle in radians.
+        """
+        upper, lower = self.trailing_edge_upper_vector, self.trailing_edge_lower_vector
+        return float(np.arctan2(lower[1], lower[0]) - np.arctan2(upper[1], upper[0]))
 
     @cached_property
     def trailing_edge_angle(self) -> float:
-        """Angle between the upper and lower surface gradients at the trailing edge."""
-        return np.arctan2(
-            *self.trailing_edge_vector
-        )
+        """Angle of the camber line at the trailing edge with the chord line.
+
+        Positive when the camber line goes up towards the trailing edge.
+
+        Returns:
+            float: Trailing edge angle in radians.
+        """
+        return float(np.arctan2(self.trailing_edge_vector[1], self.trailing_edge_vector[0]))
 
     @cached_property
     def leading_edge_angle(self) -> float:
-        """Angle between the upper and lower surface gradients at the leading edge."""
-        return np.arctan2(
-            *self.leading_edge_vector
-        )
+        """Angle of the camber line at the leading edge with the chord line.
+
+        Positive when the camber line goes up behind the leading edge.
+
+        Returns:
+            float: Leading edge angle in radians.
+        """
+        return float(np.arctan2(self.leading_edge_vector[1], self.leading_edge_vector[0]))
 
     @property
     def points(self) -> np.ndarray:
@@ -411,7 +702,12 @@ class AirfoilBase(ABC):
 
 class BsplineAirfoil(AirfoilBase):
     """Unified airfoil class handling points-based airfoils with inconsistent or
-    missing data."""
+    missing data.
+
+    The parameterization is the B-spline surface curve itself: the normalized
+    interpolating B-spline through the data (``surface_curve``). The upper and
+    lower surface curves are B-splines split off it at the leading edge.
+    """
 
     def __init__(
         self,
@@ -419,19 +715,19 @@ class BsplineAirfoil(AirfoilBase):
         name: str = "",
         description: str = "",
     ):
-        # save the surface spline object
-        self.surface_curve = surface_curve
+        """Initialize a B-spline airfoil from its surface curve.
 
-        # # # optional curve definitions
-        # self._upper_surface = upper_surface_curve
-        # self._lower_surface = lower_surface_curve
-        # self._thickness_distribution = thickness_distribution
-        # self._camber_line = camber_line
+        Args:
+            surface_curve (ParametricCurve): B-spline through the airfoil
+                points, preferably normalized (``AirfoilNormalizer``).
+            name (str): Short airfoil label, usually the filename.
+            description (str): Full name of the airfoil, usually the file header.
 
-        # the shortened name of the airfoil, usually the filename
-        self.name = name
-        # the full name of the airfoil, usually from the file header
-        self.description = name if description is None else description.replace(' AIRFOIL', '')
+        Returns:
+            None: Attributes are stored on the instance.
+        """
+        # the upper and lower surface curves are derived from the surface curve
+        super().__init__(None, None, surface_curve=surface_curve, name=name, description=description)
 
         # If the spline is not a normalized one, these properties still need to
         # be added. There should be a better way to do this, but problems for later
@@ -485,40 +781,46 @@ class BsplineAirfoil(AirfoilBase):
         #     else BSpline2D(points)
         # )
 
-        return cls(
+        airfoil = cls(
             AirfoilNormalizer.normalized_bspline(points) if normalize else BSpline2D(points),
             name=name,
             description=description,
-            # data_points=new_points,
         )
+        airfoil.data_points = points
+        return airfoil
 
     @classmethod
-    def from_file(
+    def fit(
         cls,
-        filepath: str,
-        normalize: bool = True,
-    ):
-        """Returns an Airfoil object from a data file.
-        Coordinates are normalized before passing to the Airfoil object.
+        upper_points: np.ndarray,
+        lower_points: np.ndarray,
+        name: str = "",
+        description: str = "",
+    ) -> "BsplineAirfoil":
+        """Creates a B-spline airfoil through upper and lower surface points.
 
-        Includes setting the name and full name of the airfoil based on the
-        filename and header, respectively.
+        The two surfaces are joined into one point array in Selig format and
+        interpolated by the B-spline surface curve, without normalization (the
+        points are expected to be normalized already, e.g. samples of another
+        airfoil).
 
         Args:
-            filepath (str): path to the data file.
-            normalize (bool): Whether to normalize the points before fitting.
-                Defaults to True. Please, don't change it.
-            kwargs (dict): Additional arguments for the fitting method.
+            upper_points (np.ndarray): Upper surface points [N_u, 2], from the
+                leading edge to the trailing edge.
+            lower_points (np.ndarray): Lower surface points [N_l, 2], from the
+                leading edge to the trailing edge, sharing the leading edge
+                point with the upper surface.
+            name (str): Name of the airfoil.
+            description (str): Description of the airfoil.
 
         Returns:
-            Airfoil: Airfoil object initialized with data from file.
+            BsplineAirfoil: Airfoil object through the input points.
         """
-        datafile = AirfoilDataFile(filepath)
         return cls.from_coordinate_array(
-            datafile.points,
-            name=datafile.filename,
-            description=datafile.header,
-            normalize=normalize,
+            np.vstack([np.asarray(upper_points)[::-1], np.asarray(lower_points)[1:]]),
+            name=name,
+            description=description,
+            normalize=False,
         )
 
     @classmethod
@@ -638,61 +940,48 @@ class BsplineAirfoil(AirfoilBase):
         curve.control_points = adjusted_control_points
         return curve
 
-    @cached_property
-    def camber_line(self) -> ParametricCurve:
-        """Returns the curve object for the camber line of the airfoil.
-
-        The camber line curve is obtained by placing control points midway
-        between the upper and lower control points of the airfoil surface.
-
-        Previously this was done by evaluating the upper and lower surfaces,
-        finding the midpoints defining the camber line, and fitting a curve
-        through these points. Using the control points already available
-        simplifies the process.
-
-        Returns:
-            ParametricCurve : The camber line object of the airfoil.
-        """
-        x = cosine_spacing(0, 1, 200)
-        y_upper = self.upper_surface_at(x)
-        y_lower = self.lower_surface_at(x)
-        y_camber = 0.5 * (y_upper + y_lower)
-        return BSpline2D(
-            np.column_stack([x, y_camber])
-        )
-
-    @cached_property
-    def thickness_distribution(self) -> ParametricCurve:
-        """Returns the thickness distribution of the airfoil."""
-        x = cosine_spacing(0, 1, 200)
-        y_upper = self.upper_surface_at(x)
-        y_lower = self.lower_surface_at(x)
-        thickness = (y_upper - y_lower)
-        return BSpline2D(
-            np.column_stack([x, thickness])
-        )
-
 
 class BezierAirfoil(AirfoilBase):
-    """Unified airfoil class handling points-based airfoils with inconsistent or
-    missing data."""
+    """Airfoil with one Bezier curve per surface.
+
+    The upper and lower surfaces are each a Bezier curve (`Bezier`), both
+    running from the leading edge, whose control point (0, 0) they share, to
+    the trailing edge. `fit` fits the two curves separately to points of each
+    surface by linear least squares, with the second control point of each
+    curve on x = 0. Both curves then leave the leading edge vertically, which
+    gives the rounded nose with a vertical tangent. The airfoil therefore has no
+    single surface curve: one Bezier curve through all control points would be
+    a different, smoother curve, and only a composite curve with a knot at the
+    leading edge reproduces the two surfaces. The geometry is shared with the
+    other parameterizations in `AirfoilBase`.
+    """
 
     def __init__(
         self,
-        surface_curve: ParametricCurve,
+        upper_surface: Bezier,
+        lower_surface: Bezier,
+        surface_curve: Optional[BSpline2D] = None,
         name: str = "",
         description: str = "",
     ):
-        # save the surface spline object
-        self.surface_curve = surface_curve
+        """Initialize a Bezier airfoil from its upper and lower surface curves.
 
-        # the shortened name of the airfoil, usually the filename
-        self.name = name
-        # the full name of the airfoil, usually from the file header
-        # self.description = description.replace(' AIRFOIL', '') if description is not None else name
-        self.description = name if description is None else description.replace(' AIRFOIL', '')
+        Args:
+            upper_surface (Bezier): Upper surface Bezier curve, from the
+                leading edge to the trailing edge.
+            lower_surface (Bezier): Lower surface Bezier curve, same
+                direction.
+            surface_curve (BSpline2D, optional): Normalized B-spline through
+                the airfoil data. Defaults to None.
+            name (str): Short airfoil label, usually the filename.
+            description (str): Full name of the airfoil, usually the file header.
 
-        self.u_leading_edge = 0.5
+        Returns:
+            None: Attributes are stored on the instance.
+        """
+        super().__init__(
+            upper_surface, lower_surface, surface_curve=surface_curve, name=name, description=description,
+        )
 
     @classmethod
     def from_control_points(
@@ -700,411 +989,137 @@ class BezierAirfoil(AirfoilBase):
         control_points: np.ndarray,
         name: str = "",
         description: str = "",
-        # normalize: bool = True,
-        **kwargs
-    ):
+    ) -> "BezierAirfoil":
         """Creates an Airfoil object from control points.
-        Creates the surface bezier curve and passes it to the Airfoil object.
+
+        The control points of both surfaces are given as one array in Selig
+        order (trailing edge, upper surface, leading edge, lower surface,
+        trailing edge). The middle point is the leading edge, shared by the
+        upper and lower surface curves.
 
         Args:
             control_points (np.ndarray):
-                Array of airfoil control points.
+                Array of airfoil control points, shape (2n - 1, 2) for n
+                control points per surface.
             name (str):
                 Name of the airfoil.
             description (str):
                 Description of the airfoil. (Any additional text)
-            normalize (bool):
-                    Whether to normalize the points before fitting.
-                    Defaults to True.
+
         Returns:
-            Airfoil: Airfoil object initialized with input
+            BezierAirfoil: Airfoil object initialized with input
         """
+        control_points = np.asarray(control_points, dtype=float)
+        i_le = len(control_points) // 2
         return cls(
-            SplevCBezier.from_control_points(control_points),
+            Bezier(control_points[i_le::-1]),
+            Bezier(control_points[i_le:]),
             name=name,
             description=description,
         )
 
     @classmethod
-    def from_coordinate_array(
+    def fit(
         cls,
-        points: np.ndarray,
+        upper_points: np.ndarray,
+        lower_points: np.ndarray,
+        n_control_points: int = 13,
+        control_point_spacing: str | np.ndarray = "cosine",
+        trailing_edge_thickness: float | None = None,
         name: str = "",
         description: str = "",
-        normalize: bool = True,
-        fit_method: str = "split_u_l",
-        trailing_edge_thickness: float | None = None,
-        find_trailing_edge: bool = True,
-        curvefit_kwargs: dict = {},
-    ):
-        """Creates an Airfoil object from an array of points.
+    ) -> "BezierAirfoil":
+        """Fits a Bezier curve to each surface by linear least squares
+        (`Bezier.fit`).
+
+        Both curves share the x-values of their control points: the leading
+        edge (0, 0), followed by ``n_control_points`` values of
+        ``control_point_spacing`` from 0 to 1. The second control point thus
+        lies on x = 0 as well, so both curves leave the leading edge vertically:
+        a rounded nose with a vertical tangent. The last control point is the
+        trailing edge, taken from the data or from ``trailing_edge_thickness``.
+        Only the y-values of the control points in between are fitted, for the
+        upper and lower surface separately.
+
+        The control point above (below) the leading edge must lie on its own
+        side of the chord, at |y| >= 0.002: on the other side the curve would
+        leave the leading edge the wrong way and form a cusp (29 UIUC airfoils,
+        e.g. ``du861372``, ``fx79w660a``). Where the fit puts it closer, the
+        surface is refitted with it held at |y| = 0.002; with this single
+        violated bound, that is the constrained least-squares solution.
+
+        Math:
+            X = [0, s_1 = 0, s_2, ..., s_n = 1],  s = control_point_spacing
+            Y_0 = 0,  Y_n = y(1),  Y_1..Y_{n-1} by least squares
+            s Y_1 >= 0.002,  s = +1 (upper), -1 (lower)
 
         Args:
-            points (np.ndarray):
-                Array of airfoil coordinate points.
-
+            upper_points (np.ndarray):
+                Upper surface points [N_u, 2], from the leading edge to the
+                trailing edge, normalized chord.
+            lower_points (np.ndarray):
+                Lower surface points [N_l, 2], same direction.
+            n_control_points (int):
+                Number of control points PER SIDE to use for the fitting, not
+                counting the shared leading edge point. E.g. if 13, total number
+                of control points will be 27: 13 for upper surface, 13 for lower
+                surface, and 1 shared for the leading edge clamp.
+                Defaults to 13.
+            control_point_spacing (str | np.ndarray):
+                x-spacing of the control points after the leading edge, from 0
+                to 1: "cosine", "linear", "chebyshev" or an array starting at 0.
+                Defaults to "cosine".
+            trailing_edge_thickness (float | None):
+                Thickness of the trailing edge. If specified, the end control
+                points are placed at (1, +-t/2). If None, they are the last data
+                points. Defaults to None.
             name (str):
                 Name of the airfoil.
-
             description (str):
                 Description of the airfoil. (Any additional text)
 
-            normalize (bool):
-                Whether to normalize the points before fitting. Defaults to
-                True. Keep it True, please. (if set to False, please don't, but
-                also you better be damn sure the coordinates are properly
-                formatted with a proper leading and trailing edge)
-
-            fit_method (str):
-                Method to fit the airfoil. Options are:
-                - "full": Fit the entire curve at once. Slow and risks swapping
-                    upper and lower surfaces if the fit is poor, especially for
-                    thin airfoils. Not recommended.
-                - "split_u_l": Split the points into upper and lower and fit
-                    those separately. Preferred method as it is much faster.
-                - "split_t_c": First determine camber and thickness values, then
-                    fit bezier curves to those.
-                Defaults to "split_u_l". The main reason for this is to allow
-                for different constraints, and fitting two curves separately is
-                much faster than fitting one big one.
-
-            n_control_points (int):
-                Number of control points PER SIDE to use for the fitting.
-                E.g. if 13, total number of control points will be 27: 13 for
-                upper surface, 13 for lower surface, and 1 shared for the
-                leading edge clamp. If None, it will be set to
-                the number of points in the input array.
-                Defaults to 13.
-
-            control_point_spacing (np.ndarray):
-                Spacing of the control points. Defaults to cosine spacing from 0
-                to 1 with 13 points.
-
-            end_clamp (str | np.ndarray):
-                Clamping method for the end control points. Options are: - None:
-                No clamping, the end control points will be fit. - "data": Use
-                the last point of the data as the end control point. - "origin":
-                Clamp to the origin (0, 0). - np.ndarray: Custom end control
-                points as a 2-element array. Defaults to "data".
-
-            trailing_edge_thickness (float | None):
-                Thickness of the trailing edge. If specified, the end control
-                points will be adjusted to ensure the trailing edge has the
-                specified thickness. If None, no adjustment is made. Defaults to
-                None.
-
-            damping_type (str):
-                Type of damping to apply during fitting. Options are: - "deriv":
-                Damping based on the derivative of the curve. - "dist": Damping
-                based on the distance from curve. - "none": No damping. Defaults
-                to "deriv".
-
-            w_damping (float):
-                Weighting factor for the damping. Defaults to 1e-1.
-
-            find_trailing_edge (bool):
-                Whether to find the trailing edge of the airfoil. If True, the
-                curve will be slightly processed to get a more accurate location
-                of the trailing edge. If False, the trailing edge will be
-                assumed to be the midpoint of the curve ends. Defaults to True.
-
         Raises:
-            TypeError: Input must be a numpy array. ValueError: Invalid shape
-            for input array. ValueError: Unknown fit method. ValueError: If the
-            input array does not have the correct shape
+            ValueError: Unknown control point spacing.
 
         Returns:
-            Airfoil: Airfoil object initialized with input
-
-        TODO:
-            - remove the start_clamp and end_clamp arguments, replace them with
-              leading_edge and trailing_edge arguments, which are substituted
-              accordingly by the clamp arguments for the curve fits.
-                leading_edge=origin always trailing_edge:
-                    - None | "free": no clamping, the end control points will be
-                      fit
-                    - data: use the last point of the data as the end control
-                      point
-                    - closed: clamp to the origin (0, 0)
-                    - float: defines the trailing edge thickness, 0 would be the
-                      same as "closed"
-            - add an option for the trailing edge point to either be appended to
-              the control points, or replace the final point (like it does now,
-              which is why the spacing should be linspace(0,1,n)[:-1], as the
-              last point is fixed and we dont want double points at x=1)
-
+            BezierAirfoil: Fitted airfoil object.
         """
-        if not isinstance(points, np.ndarray):
-            raise TypeError("Input must be a numpy array.")
-        if points.shape[1] != 2:
-            raise ValueError("Input array must have shape (n, 2).")
+        if isinstance(control_point_spacing, str):
+            match control_point_spacing:
+                case "cosine":
+                    spacing = cosine_spacing(0, 1, n_control_points)
+                case "linear":
+                    spacing = np.linspace(0, 1, n_control_points)
+                case "chebyshev":
+                    spacing = chebyshev_nodes(0, 1, n_control_points)
+                case _:
+                    raise ValueError(f"Unknown control point spacing: {control_point_spacing}")
+        else:
+            spacing = np.asarray(control_point_spacing, dtype=float)
+        # the leading edge point, then the spacing: its first value (x = 0)
+        # gives the vertical tangent at the leading edge
+        control_point_x = np.concatenate([[0.0], spacing])
 
-        if trailing_edge_thickness is not None and curvefit_kwargs.get('end_clamp', None) is not None:
-            raise ValueError(
-                "Cannot specify both trailing_edge_thickness and end_clamp."
-                "Well, you could, and thickness would take priority, ignoring "
-                "the end_clamp argument. So best to set end_clamp to None "
-                "explicitly to avoid confusion."
-                "This will (should)(probably)(maybe) be fixed in the future."
-            )
-
-        if normalize:
-            normalized_bspline = AirfoilNormalizer.normalized_bspline(points)
-            # If the bspline fits poorly and causes overlap, us the original points
-            if np.any((normalized_bspline.evaluate_at(np.linspace(0, normalized_bspline.u_leading_edge, 1000)).y - normalized_bspline.evaluate_at(np.linspace(normalized_bspline.u_leading_edge, 1, 1000)).y).round(8) < 0):
-                points = AirfoilNormalizer.normalize_points(points).round(8)
-                # make sure the leading edge is included in the normalized
-                # points. this should not alter the curve in any way, as the
-                # origin should part of it after normalization. This simply adds
-                # a point on the curve, or moves one along it.
-                #if len(points) % 2 == 1:
-                #    points[len(points) // 2] = np.array([0.0, 0.0])
-                #elif len(points) % 2 == 0:
-                #    np.insert(points, len(points) // 2, [0.0, 0.0], axis=0)
-                    # If origin is already present, do nothing
-                if np.any(np.all(np.isclose(points, [0.0, 0.0], atol=1e-8), axis=1)):
-                    return points
-                # Find index of point with smallest x (leading edge region)
-                i_le = np.argmin(points[:, 0])
-                # Ensure it's between upper and lower surfaces
-                # Insert [0, 0] *before* i_le if it's the first lower surface point
-                points = np.insert(points, i_le if points[i_le, 1] < 0 else i_le + 1, np.array([0.0, 0.0]), axis=0)
-
-                if fit_method == "split_t_c":
-                    warning(
-                        "Fitting BSpline for normalizatoin causes surface overlap, likely due to poor data quality. "
-                        "Using original points for fitting and switching to 'split_u_l' method."
-                    )
-                    fit_method = "split_u_l"
-            else:
-                # To improve the fitting of the new spline, points are
-                # resampled from the normalized spline.
-                points = AirfoilNormalizer.remove_overshoots(
-                    normalized_bspline.evaluate_at(
-                        np.hstack([
-                            cosine_spacing(0, normalized_bspline.u_leading_edge, num=100),
-                            cosine_spacing(normalized_bspline.u_leading_edge, 1, num=100)[1:],
-                        ])
-                    )
-                )
-
-        match fit_method:
-            case "split_u_l":
-                # split the points in upper and lower and fit those seperatly
-                # This is the prefered method as it is much faster that 'full'
-
-                # first check trailing edge thickness if specified
-                if trailing_edge_thickness is not None:
-                    upper_end_clamp = (np.array([1.0, trailing_edge_thickness / 2]), 'replace')
-                    lower_end_clamp = (np.array([1.0, -trailing_edge_thickness / 2]), 'replace')
-
-                curvefit_kwargs['start_clamp'] = curvefit_kwargs.get('start_clamp', ('origin', 'append'))
-                curvefit_kwargs['end_clamp'] = curvefit_kwargs.get('end_clamp', ('data', 'replace')) if trailing_edge_thickness is None else upper_end_clamp
-                upper = SplevBezier.fit(
-                    points[len(points)//2::-1],
-                    **curvefit_kwargs,
-                    constraints=[
-                        {   # force y>x for first control point after the LE
-                            "type": "ineq",
-                            "fun": lambda y: y[0] - 0.002
-                        },
-                        {   # ensure rounded leading edge (see GOE440)
-                            "type": "ineq",
-                            "fun": lambda y: y[1] - y[0] * 0.5
-                        },
-                    ] if curvefit_kwargs.get("control_point_spacing", None) is not None else [
-                        {   # ensure increasing x values when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: np.diff(y.reshape(-1, 2)[:, 0]) - 1e-3
-                        },
-                        {   # ensure x values > 0 when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: y.reshape(-1, 2)[:, 0]
-                        },
-                        {   # ensure x values < 1 when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: 1 - y.reshape(-1, 2)[:, 0]
-                        },
-                        {   # ensure first x value = 0 when spacing is free
-                            "type": "eq",
-                            "fun": lambda y: y.reshape(-1, 2)[0, 0]
-                        },
-                        {   # ensure first y value > 0.002 when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: y.reshape(-1, 2)[0, 1] - 0.002
-                        },
-                        {   # ensure second y value > y1 when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: y.reshape(-1, 2)[1, 1] - y.reshape(-1, 2)[0, 1]
-                        },
-                    ]
-                )
-                curvefit_kwargs['end_clamp'] = curvefit_kwargs.get('end_clamp', ('data', 'replace')) if trailing_edge_thickness is None else lower_end_clamp
-                lower = SplevBezier.fit(
-                    points[len(points)//2:],
-                    **curvefit_kwargs,
-                    constraints=[
-                        {   # force y>x for first control point after the LE
-                            "type": "ineq",
-                            "fun": lambda y: -y[0] - 0.002
-                        },
-                        {   # ensure rounded leading edge (see GOE440)
-                            "type": "ineq",
-                            "fun": lambda y: -y[1] + y[0]*0.5
-                        },
-                    ] if curvefit_kwargs.get("control_point_spacing", None) is not None else [
-                        {   # ensure increasing x values when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: np.diff(y.reshape(-1, 2)[:, 0]) - 1e-3
-                        },
-                        {   # ensure x values > 0 when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: y.reshape(-1, 2)[:, 0]
-                        },
-                        {   # ensure x values < 1 when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: 1 - y.reshape(-1, 2)[:, 0]
-                        },
-                        {   # ensure first x value = 0 when spacing is free
-                            "type": "eq",
-                            "fun": lambda y: y.reshape(-1, 2)[0, 0]
-                        },
-                        {   # ensure first y value > 0.002 when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: -y.reshape(-1, 2)[0, 1] - 0.002
-                        },
-                        {   # ensure second y value > y1 when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: -y.reshape(-1, 2)[1, 1] + y.reshape(-1, 2)[0, 1]
-                        },
-                    ]
-                )
-                surfacespline = SplevCBezier.from_control_points(
-                    np.vstack([
-                        upper.control_points[::-1],
-                        lower.control_points[1:]
-                    ])
-                )
-                surfacespline.points = points
-                airfoil = cls(
-                    surfacespline,
-                    name=name,
-                    description=description,
-                )
-                airfoil.upper_surface = upper
-                airfoil.lower_surface = lower
-                return airfoil
-
-            case "split_t_c":
-                bspline_airfoil = BsplineAirfoil(normalized_bspline)
-
-                # ---- adjust endpoint kwargs ----
-                if trailing_edge_thickness is not None:
-                    t_end_clamp = (np.array([1.0, trailing_edge_thickness]), 'replace')
-                    curvefit_kwargs['end_clamp'] = t_end_clamp
-                curvefit_kwargs['start_clamp'] = curvefit_kwargs.get('start_clamp', ('origin', 'append'))
-                curvefit_kwargs['end_clamp'] = curvefit_kwargs.get('end_clamp', None)
-
-                # ---- fit thickness curve ----
-                thickness_distribution = SplevBezier.fit(
-                    bspline_airfoil.thickness_distribution.evaluate_at(
-                        cosine_spacing(0, 1, num=200)
-                    ),
-                    # n_control_points=n_control_points,
-                    # spacing=control_point_spacing,
-                    # start_clamp='origin',
-                    # end_clamp=end_clamp,
-                    # damping_type=damping_type,
-                    # w_damping=w_damping,
-                    **curvefit_kwargs,
-                    constraints=[
-                        {   # ensure t > 0
-                            "type": "ineq",
-                            "fun": lambda y: SplevBezier.from_control_points(
-                                np.column_stack([
-                                    np.linspace(0, 1, len(y)),
-                                    y
-                                ]).evaluate_at(np.linspace(1e-8, 1, 100)).y
-                            )
-                        },
-                        # {   # ensure rounded leading edge (see GOE440)
-                        #     "type": "ineq",
-                        #     "fun": lambda y: y[0] - 0.005
-                        # },
-                        # {   # ensure rounded leading edge (see GOE440)
-                        #     "type": "ineq",
-                        #     "fun": lambda y: y[1] - y[0]*0.5
-                        # },
-                    ] if curvefit_kwargs.get("control_point_spacing", None) is None else [
-                        {   # ensure increasing x values when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: np.diff(y.reshape(-1, 2)[:, 0])
-                        },
-                        {   # ensure x values > 0when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: y.reshape(-1, 2)[:, 0]
-                        }
-                    ]
-                )
-                # ---- fit camber curve ----
-                camber_curve = SplevBezier.fit(
-                    bspline_airfoil.camber_line.evaluate_at(
-                        cosine_spacing(0, 1, num=200)
-                    ),
-                    # n_control_points=n_control_points,
-                    # spacing=control_point_spacing,
-                    # start_clamp='origin',
-                    # end_clamp=end_clamp,
-                    # damping_type=damping_type,
-                    # w_damping=w_damping,
-                    **curvefit_kwargs,
-                    constraints=[
-                        # {
-                        #     "type": "ineq",
-                        #     "fun": lambda y: y[0] + 0.002
-                        # },
-                        # {
-                        #     "type": "ineq",
-                        #     "fun": lambda y: 0.002 - y[0]
-                        # },
-                    ] if curvefit_kwargs.get("control_point_spacing", None) is None else [
-                        {   # ensure increasing x values when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: np.diff(y.reshape(-1, 2)[:, 0])
-                        },
-                        {   # ensure x values > 0when spacing is free
-                            "type": "ineq",
-                            "fun": lambda y: y.reshape(-1, 2)[:, 0]
-                        }
-                    ]
-                )
-                return cls.from_camber_thickness(
-                    thickness_distribution,
-                    camber_curve,
-                    name=name,
-                    description=description,
-                    points=points,
-                )
-            case "full":  # ! this one is a bad idea, as it is very slow
-                # TODO : change this so it combines upper and lower fit in a
-                # TODO | single optimization? (in the splevcbezier class)
-                warning(
-                    "Using 'full' fit method is not recommended, as it is very slow. "
-                )
-                # Use the composite bezier class to fit the entire curve at once
-                surfacespline = SplevCBezier.fit(
-                    points,
-                    curvefit_kwargs.get('n_control_points'),
-                    spacing=curvefit_kwargs.get('control_point_spacing'),
-                    w_damping=curvefit_kwargs.get('w_damping', 1e-1),
-                )
-                return cls(
-                    surfacespline,
-                    name=name,
-                    description=description,
-                )
-            case _:
-                raise ValueError(f"Unknown fit method: {fit_method}")
+        curves = []
+        for points, sign in ((upper_points, 1.0), (lower_points, -1.0)):
+            points = np.asarray(points, dtype=float)
+            # leading edge at the origin, trailing edge from the data or thickness
+            fixed_y = {
+                0: 0.0,
+                len(control_point_x) - 1:
+                    points[-1, 1] if trailing_edge_thickness is None else sign * trailing_edge_thickness / 2,
+            }
+            curve = Bezier.fit(points, control_point_x, fixed_y=fixed_y)
+            # keep the control point next to the leading edge on its own side
+            if sign * curve.control_points[1, 1] < 0.002:
+                curve = Bezier.fit(points, control_point_x, fixed_y={**fixed_y, 1: sign * 0.002})
+            curves.append(curve)
+        return cls(
+            curves[0],
+            curves[1],
+            name=name,
+            description=description,
+        )
 
     @classmethod
     def from_file(
@@ -1112,33 +1127,28 @@ class BezierAirfoil(AirfoilBase):
         filepath: str,
         normalize: bool = True,
         data_type: str = "coordinates",
-        curvefit_kwargs: dict = {'n_control_points': 13},
-        **kwargs: dict
-    ):
+        **fit_kwargs,
+    ) -> "BezierAirfoil":
         """Returns an Airfoil object from a data file.
-        Coordinates are normalized before passing to the Airfoil object.
-
-        Includes setting the name and full name of the airfoil based on the
-        filename and header, respectively.
 
         Args:
             filepath (str): path to the data file.
+            normalize (bool): Whether to normalize the points before fitting.
+                Defaults to True. Please, don't change it.
+            data_type (str): What the file contains: "coordinates" (airfoil
+                coordinates, fitted as in `AirfoilBase.from_file`) or
+                "control_points" (the control points, see
+                `from_control_points`). Defaults to "coordinates".
+            **fit_kwargs: Additional arguments for `fit`.
 
         Returns:
-            Airfoil: Airfoil object initialized with data from file.
+            BezierAirfoil: Airfoil object initialized with data from file.
         """
-        datafile = AirfoilDataFile(filepath)
         match data_type:
             case "coordinates":
-                return cls.from_coordinate_array(
-                    datafile.points,
-                    name=datafile.filename,
-                    description=datafile.header,
-                    normalize=normalize,
-                    curvefit_kwargs=curvefit_kwargs,
-                    **kwargs
-                )
+                return super().from_file(filepath, normalize=normalize, **fit_kwargs)
             case "control_points":
+                datafile = AirfoilDataFile(filepath)
                 return cls.from_control_points(
                     datafile.points,
                     name=datafile.filename,
@@ -1159,11 +1169,17 @@ class BezierAirfoil(AirfoilBase):
         """
         Construct airfoil from camber and thickness distributions.
 
+        The upper and lower control points are the camber control points plus
+        and minus half the thickness control points, so both curves need the
+        same x-values for their control points.
+
         Args:
             camber_curve (ParametricCurve): Bezier curve for camber line.
             thickness_curve (ParametricCurve): Bezier curve for thickness distribution.
             name (str): Optional name of airfoil.
             description (str): Optional long description.
+            points (np.ndarray): Optional data points the curves were fitted
+                to, stored as ``data_points``.
 
         Returns:
             BezierAirfoil: New instance created from camber + thickness curves.
@@ -1186,11 +1202,7 @@ class BezierAirfoil(AirfoilBase):
 
         if not np.all(x_camber == x_thickness):
             raise ValueError("Camber and thickness curves must have the same x-coordinates.")
-        else:
-            x = x_camber
-
-        assert np.all(x_camber == x_thickness), \
-            "Camber and thickness curves must have the same x-coordinates."
+        x = x_camber
 
         # Reconstruct upper/lower surface control points
         y_upper = y_camber + 0.5 * y_thickness
@@ -1199,92 +1211,31 @@ class BezierAirfoil(AirfoilBase):
         upper_cp = np.column_stack([x[::-1], y_upper[::-1]])  # Reverse for trailing → leading
         lower_cp = np.column_stack([x[1:], y_lower[1:]])      # Skip duplicate LE point
 
-        # Combine to single surface curve (just like your other logic)
-        control_points = np.vstack([upper_cp, lower_cp])
-
-        surface_curve = SplevCBezier.from_control_points(control_points)
-        surface_curve.points = points
-
-        # Attach original components for reference if needed
-        # surface_curve.camber_curve = camber_curve
-        # surface_curve.thickness_curve = thickness_curve
-
-        airfoil = cls(
-            surface_curve,
+        airfoil = cls.from_control_points(
+            np.vstack([upper_cp, lower_cp]),
             name=name,
             description=description,
         )
+        airfoil.data_points = points
         airfoil.thickness_distribution = thickness_curve
         airfoil.camber_line = camber_curve
         return airfoil
 
-        # return cls(
-        #     surface_curve,
-        #     name=name,
-        #     description=description,
-        # )
-
     @property
-    def surface(self) -> ParametricCurve:
-        """Returns a parametric surface curve representing the entire airfoil."""
-        return self.surface_curve
+    def control_points(self) -> np.ndarray:
+        """Returns the control points of both surfaces as one array.
 
-    @cached_property
-    def upper_surface(self) -> ParametricCurve:
-        return SplevBezier(
-            self.surface.control_points[self.surface.n_control_points//2::-1]
-        )
-
-    @cached_property
-    def lower_surface(self) -> ParametricCurve:
-        return SplevBezier(
-            self.surface.control_points[self.surface.n_control_points//2:]
-        )
-
-    @cached_property
-    def camber_line(self) -> ParametricCurve:
-        """Returns the curve object for the camber line of the airfoil.
-
-        The camber line curve is obtained by placing control points midway
-        between the upper and lower control points of the airfoil surface.
-
-        Previously this was done by evaluating the upper and lower surfaces,
-        finding the midpoints defining the camber line, and fitting a curve
-        through these points. Using the control points already available
-        simplifies the process.
+        Selig order (trailing edge, upper surface, leading edge, lower surface,
+        trailing edge) with the shared leading edge point once, the inverse of
+        `from_control_points`.
 
         Returns:
-            ParametricCurve : The camber line object of the airfoil.
+            np.ndarray: Control points with shape (2n - 1, 2).
         """
-        # y_upper = self.upper_surface_at(cosine_spacing(0, 1, 1000))
-        # y_lower = self.lower_surface_at(cosine_spacing(0, 1, 1000))
-        # y_camber = 0.5 * (y_upper + y_lower)
-        # return SplevBezier.fit(
-        #     np.column_stack([x, y_camber])
-        # )
-        camber_control_points = np.column_stack([
-            self.upper_surface.control_points[:,0],
-            0.5 * (
-                self.upper_surface.control_points[:,1] +
-                self.lower_surface.control_points[:,1]
-            )
-        ])
-        return SplevBezier(camber_control_points)
-
-    @cached_property
-    def thickness_distribution(self) -> ParametricCurve:
-        """Returns the thickness distribution of the airfoil."""
-        assert np.all(
-            self.upper_surface.control_points.x == self.lower_surface.control_points.x
-        )
-        thickness_control_points = np.column_stack([
-            self.upper_surface.control_points[:,0],
-            (
-                self.upper_surface.control_points[:,1] -
-                self.lower_surface.control_points[:,1]
-            )
-        ])
-        return SplevBezier(thickness_control_points)
+        return np.vstack([
+            self.upper_surface.control_points[::-1],
+            self.lower_surface.control_points[1:],
+        ]).view(Point2D)
 
 
 class KulfanAirfoil(AirfoilBase):
@@ -1301,9 +1252,15 @@ class KulfanAirfoil(AirfoilBase):
     Parameter layout:
         [upper_coeffs | lower_coeffs | le_weight | te_thickness]
 
+    The geometry (surface ordinates, thickness, crests, edges, points) is
+    shared with the other parameterizations in `AirfoilBase`; this class adds
+    the Kulfan fit and the parameter-based constructors.
+
     Args:
         upper_surface (KulfanModifiedCST): Upper Kulfan-modified CST curve.
         lower_surface (KulfanModifiedCST): Lower Kulfan-modified CST curve.
+        surface_curve (BSpline2D, optional): Normalized B-spline through the
+            airfoil data, when the airfoil was fitted to data.
         name (str): Short airfoil label.
         description (str): Optional long description.
 
@@ -1313,6 +1270,7 @@ class KulfanAirfoil(AirfoilBase):
     Attributes:
         upper_surface (KulfanModifiedCST): Upper surface curve object.
         lower_surface (KulfanModifiedCST): Lower surface curve object.
+        surface_curve (BSpline2D | None): B-spline through the airfoil data.
         name (str): Short airfoil label.
         description (str): Optional long description.
         full_name (str): Full airfoil name, typically from description or name.
@@ -1320,6 +1278,7 @@ class KulfanAirfoil(AirfoilBase):
             Optional array of raw data points used for fitting.
 
     Methods:
+        fit: Class method to fit the airfoil to upper/lower surface points.
         from_tensor: Class method to build from flat parameter vector.
         from_kulfan_params: Class method to build from Kulfan parameters.
         ...
@@ -1329,6 +1288,7 @@ class KulfanAirfoil(AirfoilBase):
         self,
         upper_surface: KulfanModifiedCST,
         lower_surface: KulfanModifiedCST,
+        surface_curve: Optional[BSpline2D] = None,
         name: str = "",
         description: str = "",
     ):
@@ -1344,18 +1304,18 @@ class KulfanAirfoil(AirfoilBase):
         Args:
             upper_surface (KulfanModifiedCST): Upper surface model.
             lower_surface (KulfanModifiedCST): Lower surface model.
+            surface_curve (BSpline2D, optional): Normalized B-spline through
+                the airfoil data. Defaults to None.
             name (str): Airfoil short name.
             description (str): Optional textual description.
 
         Returns:
             None: Attributes are stored on the instance.
         """
-        self._upper_surface = upper_surface
-        self._lower_surface = lower_surface
-        self.name = name
-        self.description = name if description is None else description
+        super().__init__(
+            upper_surface, lower_surface, surface_curve=surface_curve, name=name, description=description,
+        )
         self.full_name = self.description or name
-        self.data_points = None
 
         self.eps = max(self._upper_surface.eps, self._lower_surface.eps)
         self._validate_curves()
@@ -1773,134 +1733,6 @@ class KulfanAirfoil(AirfoilBase):
         airfoil.data_points = np.vstack([upper_points[::-1], lower_points[1:]])
         return airfoil
 
-    @classmethod
-    def from_coordinate_array(
-        cls,
-        points: np.ndarray,
-        normalize: bool = True,
-        name: str = "",
-        description: str = "",
-        n_coefficients: int = 8,
-        trailing_edge_solution: Literal["fit", "data"] = "data",
-        n1: float = 0.5,
-        n2: float = 1.0,
-    ) -> "KulfanAirfoil":
-        """Fit a Kulfan airfoil from full airfoil coordinates.
-
-        The method optionally normalizes the airfoil (Default: True), splits at
-        the leading edge, and then performs upper/lower fitting.
-
-        Math:
-            full points -> (upper, lower) -> fit upper/lower Kulfan surfaces
-
-        Args:
-            points (np.ndarray): Full airfoil points [N, 2]. normalize (bool):
-            If True, normalize and re-sample before fitting. name (str): Airfoil
-            short name. description (str): Optional textual description.
-            n_coefficients (int): Number of coefficients per side.
-            trailing_edge_solution (Literal["fit", "data"]): TE strategy. n1
-            (float): Leading-edge class exponent. n2 (float): Trailing-edge
-            class exponent.
-
-        Returns:
-            KulfanAirfoil: Fitted airfoil object.
-        """
-        pts = np.asarray(points, dtype=float)
-        if pts.ndim != 2 or pts.shape[1] != 2:
-            raise ValueError("points must have shape [N, 2]")
-
-        if normalize:
-            spline = AirfoilNormalizer.normalized_bspline(pts)
-            u_le = spline.u_leading_edge
-            upper_points = spline.evaluate_at(np.linspace(0.0, u_le, 200))[::-1]
-            lower_points = spline.evaluate_at(np.linspace(u_le, 1.0, 200))
-        else:
-            le_idx = int(np.argmin(pts[:, 0]))
-            if le_idx <= 0 or le_idx >= len(pts) - 1:
-                raise ValueError("Could not split points into upper/lower surfaces")
-            upper_points = pts[: le_idx + 1][::-1]
-            lower_points = pts[le_idx:]
-
-        airfoil = cls.fit(
-            upper_points=upper_points.round(6),
-            lower_points=lower_points.round(6),
-            n_coefficients=n_coefficients,
-            trailing_edge_solution=trailing_edge_solution,
-            n1=n1,
-            n2=n2,
-            name=name,
-            description=description,
-        )
-        airfoil.data_points = pts
-        return airfoil
-
-    @classmethod
-    def from_file(
-        cls,
-        filepath: str,
-        normalize: bool = True,
-        data_type: str = "coordinates",
-        **kwargs: dict,
-    ) -> "KulfanAirfoil":
-        """Create a Kulfan airfoil from an airfoil data file.
-
-        This method reads coordinates with `AirfoilDataFile` and delegates to
-        `from_coordinate_array`.
-
-        Math:
-            file -> points -> optional normalization -> Kulfan fit
-
-        Args:
-            filepath (str): Path to input airfoil file.
-            normalize (bool): Whether to normalize before fitting.
-            data_type (str): Only "coordinates" is supported.
-            **kwargs (dict): Extra keyword arguments forwarded to fitting.
-
-        Returns:
-            KulfanAirfoil: Fitted airfoil object from file data.
-        """
-        if data_type != "coordinates":
-            raise ValueError("KulfanAirfoil only supports data_type='coordinates'")
-
-        data = AirfoilDataFile(filepath)
-        return cls.from_coordinate_array(
-            data.points,
-            normalize=normalize,
-            name=data.filename,
-            description=data.header,
-            **kwargs,
-        )
-
-    @property
-    def upper_surface(self) -> KulfanModifiedCST:
-        """Return the upper Kulfan-modified CST surface.
-
-        Math:
-            y_u(x) = upper_surface(x)
-
-        Args:
-            None.
-
-        Returns:
-            KulfanModifiedCST: Upper surface model.
-        """
-        return self._upper_surface
-
-    @property
-    def lower_surface(self) -> KulfanModifiedCST:
-        """Return the lower Kulfan-modified CST surface.
-
-        Math:
-            y_l(x) = lower_surface(x)
-
-        Args:
-            None.
-
-        Returns:
-            KulfanModifiedCST: Lower surface model.
-        """
-        return self._lower_surface
-
     @property
     def parameters(self) -> np.ndarray:
         """Return flattened Kulfan parameter vector for this airfoil.
@@ -2024,54 +1856,6 @@ class KulfanAirfoil(AirfoilBase):
         ).astype(dtype).view(Point2D)
 
     @property
-    def points(self) -> np.ndarray:
-        """Return default cosine-sampled Selig-format coordinates.
-
-        Uses 100 points per side (199 total after LE de-duplication).
-
-        Math:
-            x_i = cosine_spacing(0, 1, 100)
-            points = coordinates_at(x_i)
-
-        Args:
-            None.
-
-        Returns:
-            np.ndarray: Coordinate array with shape [199, 2].
-        """
-        return self.coordinates_at(cosine_spacing(0, 1, num=100), dtype=np.float64)
-
-    def upper_surface_at(self, x: np.ndarray) -> np.ndarray:
-        """Evaluate upper surface ordinate values at x.
-
-        Math:
-            y_u(x) = upper_surface(x)
-
-        Args:
-            x (np.ndarray): Chordwise locations in [0, 1].
-
-        Returns:
-            np.ndarray: Upper ordinates with shape [N].
-        """
-        x = ensure_1d_vector(x)
-        return self.upper_surface.evaluate_at(x)[:, 1]
-
-    def lower_surface_at(self, x: np.ndarray) -> np.ndarray:
-        """Evaluate lower surface ordinate values at x.
-
-        Math:
-            y_l(x) = lower_surface(x)
-
-        Args:
-            x (np.ndarray): Chordwise locations in [0, 1].
-
-        Returns:
-            np.ndarray: Lower ordinates with shape [N].
-        """
-        x = ensure_1d_vector(x)
-        return self.lower_surface.evaluate_at(x)[:, 1]
-
-    @property
     def surface(self) -> CSTAirfoilSurface:
         """Return compatibility perimeter wrapper around both surfaces.
 
@@ -2085,290 +1869,6 @@ class KulfanAirfoil(AirfoilBase):
             CSTAirfoilSurface: Parametric wrapper object.
         """
         return CSTAirfoilSurface(self.upper_surface, self.lower_surface)
-
-    def thickness_at(self, x: np.ndarray) -> np.ndarray:
-        """Compute thickness distribution at x.
-
-        Math:
-            t(x) = y_u(x) - y_l(x)
-
-        Args:
-            x (np.ndarray): Chordwise locations in [0, 1].
-
-        Returns:
-            np.ndarray: Thickness values with shape [N].
-        """
-        y_upper, y_lower = self.evaluate_at(x)
-        return y_upper - y_lower
-
-    def camber_at(self, x: np.ndarray) -> np.ndarray:
-        """Compute camber line ordinate at x.
-
-        Math:
-            c(x) = (y_u(x) + y_l(x)) / 2
-
-        Args:
-            x (np.ndarray): Chordwise locations in [0, 1].
-
-        Returns:
-            np.ndarray: Camber values with shape [N].
-        """
-        y_upper, y_lower = self.evaluate_at(x)
-        return 0.5 * (y_upper + y_lower)
-
-    @property
-    def thickness_distribution(self) -> KulfanModifiedCST:
-        """Fit a single-surface Kulfan curve to thickness data.
-
-        Thickness is always non-negative in nominal airfoils, so the fitted
-        helper curve is treated as an "upper" surface convention.
-
-        Math:
-            t(x) = y_u(x) - y_l(x)
-            fit KulfanModifiedCST to [x, t(x)]
-
-        Args:
-            None.
-
-        Returns:
-            KulfanModifiedCST: Fitted thickness curve model.
-        """
-        x = cosine_spacing(0, 1, num=200)
-        thickness_points = np.column_stack([x, self.thickness_at(x)])
-        return KulfanModifiedCST.fit(
-            thickness_points,
-            n_coefficients=self.upper_surface.n_coefficients,
-            trailing_edge_solution="data",
-            surface_type="upper",
-            n1=self.upper_surface.n1,
-            n2=self.upper_surface.n2,
-        )
-
-    @property
-    def camber_line(self) -> CSTCurve:
-        """Fit a CST curve to sampled camber data.
-
-        A neutral class function (n1=n2=1) is used for smooth camber fitting.
-
-        Math:
-            c(x) = (y_u + y_l)/2
-            fit CSTCurve to [x, c(x)]
-
-        Args:
-            None.
-
-        Returns:
-            CSTCurve: Fitted camber-line curve.
-        """
-        x = cosine_spacing(0, 1, num=200)
-        camber_points = np.column_stack([x, self.camber_at(x)])
-        return CSTCurve.fit(
-            camber_points,
-            num_coefficients=self.upper_surface.n_coefficients,
-            n1=1.0,
-            n2=1.0,
-        )
-
-    @property
-    def max_thickness(self) -> Tuple[float, float]:
-        """Return maximum thickness and its x-location.
-
-        The maximum is found by dense sampling and argmax.
-
-        Math:
-            (t_max, x_t) = max_x t(x)
-
-        Args:
-            None.
-
-        Returns:
-            Tuple[float, float]: (t_max, x_at_t_max).
-        """
-        x = np.linspace(0.0, 1.0, 2000)
-        t = self.thickness_at(x)
-        idx = int(np.argmax(t))
-        return float(t[idx]), float(x[idx])
-
-    @property
-    def max_camber(self) -> Tuple[float, float]:
-        """Return signed maximum camber magnitude and its x-location.
-
-        The extremum is located by maximizing absolute camber and preserving
-        the sampled sign at that location.
-
-        Math:
-            x_c = argmax_x |c(x)|,
-            c_max = c(x_c)
-
-        Args:
-            None.
-
-        Returns:
-            Tuple[float, float]: (c_max_signed, x_at_c_max).
-        """
-        x = np.linspace(0.0, 1.0, 2000)
-        c = self.camber_at(x)
-        idx = int(np.argmax(np.abs(c)))
-        return float(c[idx]), float(x[idx])
-
-    @property
-    def leading_edge_radius(self) -> float:
-        """Estimate leading-edge radius from surface curvature.
-
-        The estimate averages upper/lower curvature magnitudes near x=0.
-
-        Math:
-            R_le ~ 1 / (0.5*(|kappa_u| + |kappa_l|))
-
-        Args:
-            None.
-
-        Returns:
-            float: Estimated leading-edge radius (inf for zero curvature).
-        """
-        x_le = np.array([1e-8])
-        kappa_u = abs(float(self.upper_surface.curvature_at(x_le)[0]))
-        kappa_l = abs(float(self.lower_surface.curvature_at(x_le)[0]))
-        kappa_avg = 0.5 * (kappa_u + kappa_l)
-        return np.inf if kappa_avg < self.eps else 1.0 / kappa_avg
-
-
-    @property
-    def trailing_edge_angle(self) -> float:
-        """Compute trailing-edge included angle in degrees.
-
-        Math:
-            theta_te = |atan(y'_u) - atan(y'_l)| * 180/pi
-
-        Args:
-            None.
-
-        Returns:
-            float: Trailing-edge angle in degrees.
-        """
-        x_te = np.array([0.99])
-        dy_upper = float(self.upper_surface.first_deriv_at(x_te)[0])
-        dy_lower = float(self.lower_surface.first_deriv_at(x_te)[0])
-        return abs(np.arctan(dy_upper) - np.arctan(dy_lower)) * 180.0 / np.pi
-
-    @property
-    def trailing_edge_thickness(self) -> float:
-        """Return trailing-edge thickness at x=1.
-
-        Math:
-            t_te = y_u(1) - y_l(1)
-
-        Args:
-            None.
-
-        Returns:
-            float: Trailing-edge thickness.
-        """
-        return float(self.thickness_at(np.array([1.0]))[0])
-
-    @property
-    def trailing_edge_wedge_angle(self) -> float:
-        """Compute wedge angle near the trailing edge in degrees.
-
-        This uses derivatives at x=1-eps to reduce endpoint singular effects.
-
-        Math:
-            gamma_te = |atan(y'_u) - atan(y'_l)| * 180/pi
-
-        Args:
-            None.
-
-        Returns:
-            float: Trailing-edge wedge angle in degrees.
-        """
-        x_te = np.array([1.0 - 1e-8])
-        dy_upper = float(self.upper_surface.first_deriv_at(x_te)[0])
-        dy_lower = float(self.lower_surface.first_deriv_at(x_te)[0])
-        return abs(np.arctan(dy_upper) - np.arctan(dy_lower)) * 180.0 / np.pi
-
-    @property
-    def upper_crest(self) -> Tuple[float, float]:
-        """Return upper crest location and ordinate.
-
-        The crest is approximated by dense sampling and argmax on upper y.
-
-        Math:
-            x_z_u = argmax_x y_u(x), y_z_u = y_u(x_z_u)
-
-        Args:
-            None.
-
-        Returns:
-            Tuple[float, float]: (x_crest, y_crest) for upper surface.
-        """
-        x = np.linspace(0.0, 1.0, 2000)
-        y = self.upper_surface_at(x)
-        idx = int(np.argmax(y))
-        return float(x[idx]), float(y[idx])
-
-    @property
-    def lower_crest(self) -> Tuple[float, float]:
-        """Return lower crest location and ordinate.
-
-        The crest is approximated by dense sampling and argmin on lower y.
-
-        Math:
-            x_z_l = argmin_x y_l(x), y_z_l = y_l(x_z_l)
-
-        Args:
-            None.
-
-        Returns:
-            Tuple[float, float]: (x_crest, y_crest) for lower surface.
-        """
-        x = np.linspace(0.0, 1.0, 2000)
-        y = self.lower_surface_at(x)
-        idx = int(np.argmin(y))
-        return float(x[idx]), float(y[idx])
-
-    @property
-    def upper_crest_curvature(self) -> float:
-        """Return curvature at the upper crest.
-
-        Math:
-            kappa_z_u = kappa_u(x_z_u)
-
-        Args:
-            None.
-
-        Returns:
-            float: Upper crest curvature.
-        """
-        x_crest, _ = self.upper_crest
-        return float(self.upper_surface.curvature_at(np.array([x_crest]))[0])
-
-    @property
-    def lower_crest_curvature(self) -> float:
-        """Return curvature at the lower crest.
-
-        Math:
-            kappa_z_l = kappa_l(x_z_l)
-
-        Args:
-            None.
-
-        Returns:
-            float: Lower crest curvature.
-        """
-        x_crest, _ = self.lower_crest
-        return float(self.lower_surface.curvature_at(np.array([x_crest]))[0])
-
-    @property
-    def area(self) -> float:
-        """Return the enclosed airfoil area from base polygon moments.
-
-        This override keeps the Kulfan-specific API location while delegating
-        to the shared geometric-moment implementation in :class:`AirfoilBase`.
-
-        Returns:
-            float: Positive enclosed area, units length^2.
-        """
-        return float(super().area)
 
     def _validate_thickness(self) -> bool:
         """Check sampled thickness non-negativity.
@@ -2470,6 +1970,271 @@ class CSTAirfoil(KulfanAirfoil):
     Returns:
         KulfanAirfoil: Behaviorally identical instance.
     """
+
+
+class PARSECAirfoil(AirfoilBase):
+    """Represent one PARSEC airfoil with NumPy curve models.
+
+    Both surfaces are `PARSECCurve` polynomials sharing the leading-edge
+    radius. The 11 PARSEC parameters (leading-edge radius, crest location and
+    curvature of each surface, trailing-edge ordinate, thickness, direction and
+    wedge angle) follow from the 12 coefficients, which have one degree of
+    freedom less because |a_1| is shared. Same polynomial as the torch
+    `numfoil.torch.airfoil.TorchPARSECAirfoil`; the trailing-edge wedge angle
+    gamma_te is positive for a normal airfoil here (the torch class still uses
+    the opposite sign).
+
+    The geometry (surface ordinates, thickness, crests, edges, points) is
+    shared with the other parameterizations in `AirfoilBase`; this class adds
+    the PARSEC fit and the parameter-based constructor.
+
+    Math:
+        y_u(x) = sum_j a_u,j x^{p_j},  y_l(x) = sum_j a_l,j x^{p_j}
+        p = [1/2, 1, 3/2, 2, 5/2, 3]
+        a_u,1 = -a_l,1 = sqrt(2 r_le)
+
+    Parameter layout:
+        [r_le, x_z_u, y_z_u, k_z_u, x_z_l, y_z_l, k_z_l, y_te, t_te, theta_te, gamma_te]
+
+    Args:
+        upper_surface (PARSECCurve): Upper PARSEC curve (a_1 > 0).
+        lower_surface (PARSECCurve): Lower PARSEC curve (a_1 < 0).
+        surface_curve (BSpline2D, optional): Normalized B-spline through the
+            airfoil data, when the airfoil was fitted to data.
+        name (str): Short airfoil label.
+        description (str): Optional long description.
+    """
+
+    def __init__(
+        self,
+        upper_surface: PARSECCurve,
+        lower_surface: PARSECCurve,
+        surface_curve: Optional[BSpline2D] = None,
+        name: str = "",
+        description: str = "",
+    ):
+        """Initialize a PARSEC airfoil from its upper and lower surface curves.
+
+        Args:
+            upper_surface (PARSECCurve): Upper surface curve.
+            lower_surface (PARSECCurve): Lower surface curve.
+            surface_curve (BSpline2D, optional): Normalized B-spline through
+                the airfoil data. Defaults to None.
+            name (str): Airfoil short name.
+            description (str): Optional textual description.
+
+        Returns:
+            None: Attributes are stored on the instance.
+        """
+        super().__init__(
+            upper_surface, lower_surface, surface_curve=surface_curve, name=name, description=description,
+        )
+        self._validate_curves()
+
+    def _validate_curves(self) -> None:
+        """Validate that the two surfaces form one PARSEC airfoil.
+
+        Math:
+            a_u,1 >= 0 > a_l,1,
+            r_le,u = r_le,l
+
+        Args:
+            None.
+
+        Returns:
+            None: Raises on incompatibility.
+        """
+        if self.upper_surface.surface_type != "upper":
+            raise ValueError("upper_surface must be an upper surface (a_1 >= 0)")
+        if self.lower_surface.surface_type != "lower":
+            raise ValueError("lower_surface must be a lower surface (a_1 < 0)")
+        if not np.isclose(
+            self.upper_surface.leading_edge_radius,
+            self.lower_surface.leading_edge_radius,
+            rtol=1e-8,
+            atol=1e-12,
+        ):
+            raise ValueError("Upper/lower surfaces must share the leading-edge radius")
+
+    @classmethod
+    def from_parsec_params(
+        cls,
+        r_le: float,
+        x_z_u: float,
+        y_z_u: float,
+        k_z_u: float,
+        x_z_l: float,
+        y_z_l: float,
+        k_z_l: float,
+        y_te: float = 0.0,
+        t_te: float = 0.0,
+        theta_te: float = 0.0,
+        gamma_te: float = 0.0,
+        name: str = "",
+        description: str = "",
+    ) -> "PARSECAirfoil":
+        """Build an airfoil from the 11 PARSEC parameters.
+
+        The trailing-edge thickness and wedge angle are split symmetrically
+        over the two surfaces. Angles are in radians; the wedge angle
+        ``gamma_te`` is positive for a normal trailing edge, where the upper
+        surface comes down onto the lower one (same definition as
+        `AirfoilBase.trailing_edge_wedge_angle`).
+
+        Math:
+            y_te,u = y_te + t_te / 2,  y_te,l = y_te - t_te / 2
+            y'_u(1) = tan(theta_te - gamma_te / 2)
+            y'_l(1) = tan(theta_te + gamma_te / 2)
+
+        Args:
+            r_le (float): Leading-edge radius, shared by both surfaces.
+            x_z_u (float): Chordwise location of the upper crest.
+            y_z_u (float): Ordinate of the upper crest.
+            k_z_u (float): Second derivative y'' at the upper crest.
+            x_z_l (float): Chordwise location of the lower crest.
+            y_z_l (float): Ordinate of the lower crest.
+            k_z_l (float): Second derivative y'' at the lower crest.
+            y_te (float): Trailing-edge ordinate (camber at x=1).
+            t_te (float): Trailing-edge thickness.
+            theta_te (float): Trailing-edge direction (camber angle at x=1).
+            gamma_te (float): Trailing-edge wedge angle, positive for a normal
+                airfoil.
+            name (str): Airfoil short name.
+            description (str): Optional textual description.
+
+        Returns:
+            PARSECAirfoil: Instantiated airfoil object.
+        """
+        t_te = abs(t_te)
+        upper_curve = PARSECCurve.from_parameters(
+            r_le, x_z_u, y_z_u, k_z_u,
+            y_te=y_te + t_te / 2.0,
+            dy_te=np.tan(theta_te - gamma_te / 2.0),
+            surface_type="upper",
+        )
+        lower_curve = PARSECCurve.from_parameters(
+            r_le, x_z_l, y_z_l, k_z_l,
+            y_te=y_te - t_te / 2.0,
+            dy_te=np.tan(theta_te + gamma_te / 2.0),
+            surface_type="lower",
+        )
+        return cls(
+            upper_surface=upper_curve,
+            lower_surface=lower_curve,
+            name=name,
+            description=description,
+        )
+
+    @classmethod
+    def fit(
+        cls,
+        upper_points: np.ndarray,
+        lower_points: np.ndarray,
+        name: str = "",
+        description: str = "",
+    ) -> "PARSECAirfoil":
+        """Fit a PARSEC airfoil to upper and lower surface points.
+
+        PARSEC curves are linear in their coefficients, so the fit is a linear
+        least-squares problem in the 12 coefficients [a_u, a_l], with three
+        linear equality constraints:
+
+        - a_u,1 + a_l,1 = 0: one leading-edge radius for both surfaces;
+        - sum(a_u) = y_u(1) and sum(a_l) = y_l(1): the trailing edge is taken
+          from the last data points, like ``trailing_edge_solution="data"`` in
+          `KulfanAirfoil.fit`.
+
+        The PARSEC parameters follow from the fitted coefficients
+        (`parameters`).
+
+        Math:
+            min ||M_u a_u - y_u||^2 + ||M_l a_l - y_l||^2
+            s.t. a_u,1 + a_l,1 = 0,  sum(a_u) = y_u,N,  sum(a_l) = y_l,N
+
+        Args:
+            upper_points (np.ndarray): Upper surface points [N_u, 2], from the
+                leading edge to the trailing edge, normalized chord.
+            lower_points (np.ndarray): Lower surface points [N_l, 2], same
+                direction.
+            name (str): Airfoil short name.
+            description (str): Optional textual description.
+
+        Returns:
+            PARSECAirfoil: Fitted airfoil object.
+        """
+        upper = np.asarray(upper_points, dtype=float)
+        lower = np.asarray(lower_points, dtype=float)
+        M_upper = PARSECCurve.basis(np.clip(upper[:, 0], 0.0, 1.0))  # [N_u, 6]
+        M_lower = PARSECCurve.basis(np.clip(lower[:, 0], 0.0, 1.0))  # [N_l, 6]
+        M = np.block([
+            [M_upper, np.zeros_like(M_upper)],
+            [np.zeros_like(M_lower), M_lower],
+        ])  # [N_u + N_l, 12]
+        y = np.concatenate([upper[:, 1], lower[:, 1]])
+
+        G = np.zeros((3, 12))
+        G[0, [0, 6]] = 1.0      # a_u,1 + a_l,1 = 0 (shared leading-edge radius)
+        G[1, :6] = 1.0          # y_u(1) = sum(a_u)
+        G[2, 6:] = 1.0          # y_l(1) = sum(a_l)
+        h = np.array([0.0, upper[-1, 1], lower[-1, 1]])
+
+        coefficients = equality_constrained_lstsq(M, y, G, h)
+        airfoil = cls(
+            upper_surface=PARSECCurve(coefficients[:6]),
+            lower_surface=PARSECCurve(coefficients[6:]),
+            name=name,
+            description=description,
+        )
+        airfoil.data_points = np.vstack([upper[::-1], lower[1:]])
+        return airfoil
+
+    @property
+    def parameters(self) -> np.ndarray:
+        """Return the 11 PARSEC parameters, angles in radians.
+
+        Same layout as `TorchPARSECAirfoil.parsec_params`; the wedge angle is
+        positive for a normal airfoil and equals `trailing_edge_wedge_angle`.
+
+        Math:
+            y_te = (y_te,u + y_te,l) / 2,  t_te = |y_te,u - y_te,l|
+            theta_te = (atan(y'_u(1)) + atan(y'_l(1))) / 2
+            gamma_te = atan(y'_l(1)) - atan(y'_u(1))
+
+        Args:
+            None.
+
+        Returns:
+            np.ndarray: [r_le, x_z_u, y_z_u, k_z_u, x_z_l, y_z_l, k_z_l,
+            y_te, t_te, theta_te, gamma_te].
+        """
+        r_le, x_z_u, y_z_u, k_z_u, y_te_u, dy_te_u = self.upper_surface.parameters
+        _, x_z_l, y_z_l, k_z_l, y_te_l, dy_te_l = self.lower_surface.parameters
+        return np.array([
+            r_le,
+            x_z_u, y_z_u, k_z_u,
+            x_z_l, y_z_l, k_z_l,
+            0.5 * (y_te_u + y_te_l),
+            abs(y_te_u - y_te_l),
+            0.5 * (np.arctan(dy_te_u) + np.arctan(dy_te_l)),
+            np.arctan(dy_te_l) - np.arctan(dy_te_u),
+        ])
+
+    params = parameters
+
+    @cached_property
+    def surface(self) -> CSTAirfoilSurface:
+        """Return a perimeter-parameterized surface wrapper.
+
+        Math:
+            u in [0, 0.5] -> upper,  u in [0.5, 1] -> lower
+
+        Args:
+            None.
+
+        Returns:
+            CSTAirfoilSurface: Wrapper around both PARSEC curves.
+        """
+        return CSTAirfoilSurface(self.upper_surface, self.lower_surface)
 
 
 class NACA4Airfoil(AirfoilBase):

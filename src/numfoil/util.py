@@ -265,4 +265,3 @@ def smoothstep(x, N=2, deriv=0):
                 "derivative must be 0, 1, or 2, "
                 f"but got {deriv}."
             )
-

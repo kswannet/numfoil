@@ -484,7 +484,7 @@ def normalize_airfoil_dir(original_dir: str = "UIUC_airfoils/original", output_d
             try:
                 airfoil = BezierAirfoil.from_file(
                     os.path.join(original_dir, file),
-                    curvefit_kwargs=curvefit_kwargs
+                    **curvefit_kwargs
                 )
                 filename = os.path.join(output_dir, f"{airfoil.name}.dat")
                 np.savetxt(filename, airfoil.points, fmt="%.6f", header=airfoil.description, comments="")

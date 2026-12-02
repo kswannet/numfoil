@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, Union, List
+from typing import Optional, Tuple, Union, Literal
 from functools import cached_property
 from warnings import warn as warning
 from abc import ABC, abstractmethod
@@ -7,12 +7,10 @@ from abc import ABC, abstractmethod
 import numpy as np
 import scipy.optimize as opt
 import scipy.interpolate as si
-from scipy.spatial import KDTree
 from scipy.special import comb
 import matplotlib.pyplot as plt
 
 from .geom2d import normalize_2d, rotate_2d_90ccw, Point2D, Geom2D
-from ..util import cosine_spacing, chebyshev_nodes, ensure_1d_vector
 # from .data import NormalizedAirfoilCoordinates
 
 
@@ -186,71 +184,47 @@ class ParametricCurve(Curve, ABC):
     def find_u(
             self,
             points: np.ndarray,
-            method: str = "L2_norm",
             verbose: bool = False,
             guess: Optional[np.ndarray] = None,
-    ) -> float:
+    ) -> np.ndarray:
         """Find the parameter value ``u`` of the location on the curve closest
         to a given point ``(x, y)``.
+
+        Minimizes the squared residuals between the point(s) and the curve
+        (``scipy.optimize.least_squares``). Squared residuals are smooth, also
+        at a point that lies on the curve, where a summed distance would have a
+        kink (like |x| at 0) that makes gradient-based optimizers stop.
+
+        Math:
+            u* = argmin_u ||p - C(u)||^2,  u in [0, 1]
 
         Args:
             points (np.ndarray):
                 A set of points to find the parametric value for.
 
-            method (str):
-                Optimization method to use.
-                Options are "least_squares" or "L2_norm".
-                Defaults to "L2_norm".
-
             verbose (bool):
                 Whether to print additional result information.
                 Defaults to False.
 
+            guess (np.ndarray, optional):
+                Initial guess of ``u`` per point. Defaults to 0.5.
+
         Returns:
-            float: The parameter value ``u`` for the given point.
-            OR
-            opt.OptimizeResult: The full optimization result.
+            np.ndarray: The parameter value ``u`` for each given point.
         """
         points = np.atleast_2d(points)
-        init_guess = guess or np.array([0.5] * len(points))
+        init_guess = np.array([0.5] * len(points)) if guess is None else guess
 
-        def objective(u):
-            residuals = points - self.evaluate_at(u)
-
-            match method:
-                case "least_squares":
-                    return residuals.ravel()
-
-                case "L2_norm":
-                    return np.linalg.norm(residuals, axis=1).sum()
-
-                case _:
-                    raise ValueError(
-                        "Invalid method. Use 'least_squares' or 'L2_norm'."
-                    )
-
-        match method:
-            case "least_squares":
-                result = opt.least_squares(
-                    objective, init_guess,
-                    bounds=(np.zeros(len(points)), np.ones(len(points))),
-                )
-            case "L2_norm":
-                result = opt.minimize(
-                    objective, init_guess,
-                    bounds=[(0., 1)]*len(points),
-                    # method="SLSQP"
-                )
-            case _:
-                raise ValueError(
-                    "Invalid method. Use 'least_squares' or 'L2_norm'."
-                )
-
+        result = opt.least_squares(
+            lambda u: (points - self.evaluate_at(u)).ravel(),
+            init_guess,
+            bounds=(np.zeros(len(points)), np.ones(len(points))),
+        )
         if verbose:
             print(result)
         if not result.success:
             raise ValueError(
-                "failed to find u, optimization success {result.success}"
+                f"failed to find u, optimization success {result.success}"
             )
         return result.x
 
@@ -397,336 +371,80 @@ class BSpline2D(ParametricCurve):
 
 
 class Bezier(ParametricCurve):
-    """Represents a Bezier curve using control points.
+    """Represent a single Bezier curve with NumPy.
 
-    Refs:
-        https://www.youtube.com/watch?v=jvPPXbo87ds
+    A Bezier curve of degree n is defined by its n + 1 control points P_i,
+    weighted by the Bernstein polynomials of the curve parameter u in [0, 1].
+    It starts at the first and ends at the last control point, tangent to the
+    first and last leg of the control polygon. Its derivatives are Bezier
+    curves of lower degree (the hodograph). `BezierAirfoil` uses one per
+    surface.
+
+    Math:
+        B(u) = sum_{i=0}^{n} b_{i,n}(u) P_i
+        b_{i,n}(u) = binom(n, i) u^i (1 - u)^{n-i}
+        B'(u) = n sum_{i=0}^{n-1} b_{i,n-1}(u) (P_{i+1} - P_i)
+
+    Args:
+        control_points (np.ndarray): Control points P_0..P_n, shape [n + 1, 2].
     """
 
-    def __init__(
-        self,
-        control_points: np.ndarray,
-        points: np.ndarray = None,
-    ):
-        """
-        Initialize a BezierCurve instance.
+    def __init__(self, control_points: np.ndarray):
+        """Initialize a Bezier curve from its control points.
 
         Args:
-            points (np.ndarray): Input coordinates for fitting the curve.
-            n_control_points (int): Number of control points to fit.
-            control_point_spacing (str): control_point_spacing method for control points ("linear" or "cosine").
+            control_points (np.ndarray): Control points with shape [n + 1, 2].
+
+        Returns:
+            None: Attributes are stored on the instance.
         """
-        if control_points.ndim != 2 or control_points.shape[1] != 2:
-            raise ValueError(
-                "control_points must be a 2D array with shape (n, 2)."
-            )
+        control_points = np.asarray(control_points, dtype=float)
+        if control_points.ndim != 2 or control_points.shape[1] != 2 or len(control_points) < 2:
+            raise ValueError("control_points must have shape [n + 1, 2], with at least 2 points")
+        self._control_points = control_points
 
-        self.control_points = control_points
-        self.points = points
+    @property
+    def control_points(self) -> Point2D:
+        """Return the control points of the curve.
 
-    @cached_property
+        Returns:
+            Point2D: Control points with shape [n + 1, 2].
+        """
+        return self._control_points.view(Point2D)
+
+    @property
     def degree(self) -> int:
-        """Return the degree of the Bézier curve.
-        degree k = n_control_points - 1
+        """Return the degree of the curve.
+
+        Math:
+            n = number of control points - 1
 
         Returns:
-            int: The degree of the Bézier curve.
+            int: Degree n.
         """
-        return self.n_control_points - 1
+        return len(self._control_points) - 1
 
-    @cached_property
-    def spline(self) -> Tuple[np.ndarray, np.ndarray, int]:
-        """Retrieve the Bspline spline representation of the Bézier curve, which
-        can be used with scipy.interpolate.splev to evaluate the curve.
+    @staticmethod
+    def bernstein_basis(u: Union[float, np.ndarray], degree: int) -> np.ndarray:
+        """Return the Bernstein basis matrix of a Bezier curve.
 
-        This has no real purpose for this Bezier class definition, but could be
-        useful for interfacing with other code that expects a (t, c, k) spline
-        definition.
+        A static method, so the same matrix serves evaluation and `fit`.
 
-        Bspline knots are defined as the parameter boundary points (0,1), with
-        multiplicity (degree + 1) to clamp the endpoints.
-
-        Returns:
-            tuple: A tuple (t, c, k) representing the spline.
-        """
-        return (self.knots, self.control_points, self.degree)
-
-    @cached_property
-    def knots(self):
-        """
-        Bezier curve does not have knots, but this property is defined for
-        consistency with other classes. Additionaly, a Bspline definition of
-        the Bezier curve can be obtained by calling the spline property.
-
-        Alternative implementation:
-            Retrieve the knot vector of the spline.
-            ``t = self.spline[0]``
-
-            Returns:
-                np.ndarray: Knot vector of the spline.
-        """
-        # warning(
-        #     "A Bézier curve does not normally have knots. "
-        #     + "A knot vector clamping the endpoints is constructed for a Bspline definition.\n"
-        #     + "For a Bspline defintion of the bezier curve, call the spline property."
-        # )
-        knot_vector = np.hstack(
-            [
-            [0.0] * (self.degree + 1),
-            [1.0] * (self.degree + 1)
-            ]
-        )
-        return knot_vector
-
-    @cached_property
-    def coefficient_matrix(self) -> np.ndarray:
-        """Compute the characteristic matrix of coefficients for a Bézier curve.
-
-        This method calculates the matrix of coefficients used in the construction
-        of a Bézier curve of a given degree. The matrix is computed using binomial
-        coefficients and combinatorial logic.
-
-        Returns:
-            np.ndarray: A 2D numpy array representing the characteristic matrix of
-            coefficients for the Bézier curve.
-        """
-        n = self.degree
-        matrix = np.zeros((self.n_control_points, self.n_control_points))
-        for i in range(self.n_control_points):
-            for j in range(i + 1):
-                matrix[i, j] = (-1) ** (i - j) * np.math.comb(n, i) * np.math.comb(i, j)
-        return matrix
-
-    def evaluate_at(self, u: Union[float, np.ndarray]) -> np.ndarray:
-        """Evaluate the Bézier curve at parametric location(s) ``u``.
+        Math:
+            M_ki = binom(n, i) u_k^i (1 - u_k)^{n-i}
 
         Args:
-            u (float or array-like): Parametric location(s) to evaluate. Must be in the range [0, 1].
+            u (float | np.ndarray): Curve parameter(s) in [0, 1].
+            degree (int): Degree n of the curve.
 
         Returns:
-            np.ndarray: Evaluated curve point(s) as a 2D array. For scalar input, returns shape (2,).
+            np.ndarray: Basis matrix with shape [N, n + 1].
         """
-        u = ensure_1d_vector(u)
-        # Basis matrix [1, t, t^2, ..., t^n]
-        # basis = u[:, None] ** np.arange(self.n_control_points)
-        basis = np.power.outer(u, np.arange(self.n_control_points))
-        return basis @ self.coefficient_matrix @ self.control_points
+        u = np.atleast_1d(np.asarray(u, dtype=float))[:, None]
+        i = np.arange(degree + 1)
+        return comb(degree, i) * u**i * (1.0 - u) ** (degree - i)
 
-    def first_deriv_at(self, u: Union[float, np.ndarray]) -> np.ndarray:
-        """Evaluate the Bézier curve's first derivative at parametric
-        location(s) ``u``.
-
-        Args:
-            u (float or array-like): Parametric location(s) to evaluate.
-            Must be in the range [0, 1].
-
-        Returns:
-            np.ndarray: Evaluated curve point(s) as a 2D array. For scalar
-            input, returns shape (2,).
-        """
-        u = ensure_1d_vector(u)
-        # Basis matrix for (n-1)-degree Bernstein polynomials
-        # Basis matrix [0, 1, 2t, ..., (n-1)t^(n-2)]
-        powers = np.arange(self.n_control_points)
-        basis = powers * u[:, None] ** (powers - 1)
-        return (basis @ self.coefficient_matrix @ self.control_points )
-
-    def second_deriv_at(self, u: Union[float, np.ndarray]) -> np.ndarray:
-        """Evaluate the Bézier curve's second derivative at parametric
-        location(s) ``u``.
-
-        Args:
-            u (float or array-like): Parametric location(s) to evaluate.
-            Must be in the range [0, 1].
-
-        Returns:
-            np.ndarray: Evaluated curve point(s) as a 2D array. For scalar
-            input, returns shape (2,).
-        """
-        u = ensure_1d_vector(u)
-        # Basis matrix for (n-2)-degree Bernstein polynomials
-        # Basis matrix [0, 0, 2, 6t, ..., (n-2)(n-1)t^(n-3)]
-        powers = np.arange(self.n_control_points)
-        basis = powers * (powers - 1) * u[:, None] ** (powers - 2)
-        return (basis @ self.coefficient_matrix @ self.control_points )
-
-    @classmethod
-    def fit(
-        cls,
-        points: np.ndarray,
-        n_control_points: int,
-        fix_endpoints: bool = True,
-        w_damping: float = 0,
-        return_results: bool = False,
-    ) -> "Bezier":
-        """Fit be the Bézier curve to the given points.
-
-        Args:
-            points (np.ndarray):
-                coordinate points to fit the curve to.
-
-            n_control_points (int):
-                number of control points to fit.
-
-            fix_endpoints (bool, optional):
-                whether the endpoints (control points) should be forced to
-                coincide with the first and lastdatapoint.
-                Defaults to True.
-
-            w_damping (float, optional):
-                regularization weight parameter for control point location.
-                Defaults to 0.
-
-            return_results (bool, optional):
-                whether to return the optimization results.
-                Defaults to False.
-
-        Raises:
-            ValueError:
-                input points must be a 2D array with shape (m, 2).
-
-            ValueError:
-                Number of points must be greater than or equal to
-                n_control_points.
-
-            ValueError:
-                invalid optimization method.
-
-        Returns:
-            Bezier: _description_
-        """
-        # input validation
-        if points.ndim != 2 or points.shape[1] != 2:
-            raise ValueError("points must be a 2D array with shape (m, 2).")
-        if len(points) < n_control_points:
-            raise ValueError(
-                "Number of points must be greater than or equal to n_control_points."
-            )
-
-        # adjust number of control points to fit if endpoints are fixed
-        if fix_endpoints:
-            n_control_points -= 2
-
-        # initial guesses are taken from data points
-        init_guess = points[
-            np.linspace(0, len(points) - 1, n_control_points, dtype=int)
-        ]
-
-        def objective(flat_control_points: np.ndarray) -> np.ndarray:
-            """Objective function for control point fitting optimization.
-
-            Args:
-                flat_control_points (array): flattened control points.
-
-            Returns:
-                np.ndarray: shortest distances between data points and curve.
-            """
-            control_points = flat_control_points.reshape(-1, 2)  # unflatten
-            if fix_endpoints:
-                control_points = np.vstack(
-                    (points[0], control_points, points[-1])
-                )
-
-            # control point location regularization term
-            smoothness_penalty = w_damping * np.sum(
-                np.linalg.norm(
-                    # np.diff(control_points, axis=0),
-                    control_points,
-                    axis=1,
-                    )
-            )
-
-            curve_points = cls(control_points).evaluate_at(
-                np.linspace(0, 1, 500)
-            )
-            distances, _ = KDTree(curve_points).query(points)
-            return np.sum(distances)**2 + smoothness_penalty
-
-        results = opt.minimize(objective, init_guess.ravel())
-
-        control_points = results.x.reshape(-1, 2)
-        if fix_endpoints:
-            control_points = np.vstack((points[0], control_points, points[-1]))
-
-        return (cls(control_points, points), results) if return_results else cls(control_points, points)
-
-
-class  SplevBezier(ParametricCurve):
-    """Bezier curve defined by a B-spline representation.
-    Represents a Bezier curve defined by a B-spline representation (tck tuple)
-    with the knot vector clamping the endpoints.
-    The resulting curve should be the same as using the Bezier class directly,
-    whoever, this version uses the scipy.interpolate.splev method for
-    evaluations.
-    """
-    def __init__(
-        self,
-        control_points: np.ndarray,
-        points: np.ndarray = None,
-    ):
-        self._control_points = control_points.view(Point2D)
-        self.points = points
-
-    @cached_property
-    def spline(self) -> Tuple[np.ndarray, np.ndarray, int]:
-        """Retrieve the Bspline spline representation of the Bézier curve, which
-        can be used with scipy.interpolate.splev to evaluate the curve.
-
-        This has no real purpose for this Bezier class definition, but could be
-        useful for interfacing with other code that expects a (t, c, k) spline
-        definition.
-
-        Bspline knots are defined as the parameter boundary points (0,1), with
-        multiplicity (degree + 1) to clamp the endpoints.
-
-        Returns:
-            tuple: A tuple (t, c, k) representing the spline.
-        """
-        return (self.knots, self._control_points.T, self.degree)
-
-    # @property
-    # def control_points(self) -> np.ndarray:
-    #     """Retrieve the control points of the spline."""
-    #     return self.spline[1].T
-
-    @cached_property
-    def n_control_points(self) -> int:
-        """Return the number of control points."""
-        return len(self._control_points)
-
-    @cached_property
-    def degree(self) -> int:
-        """Return the degree of the Bézier curve.
-        degree k = n_control_points - 1
-
-        Returns:
-            int: The degree of the Bézier curve.
-        """
-        return self.n_control_points - 1
-
-    @cached_property
-    def knots(self):
-        """
-        Bezier curve does not have knots, but this property is defined for
-        consistency with other classes. Additionaly, a Bspline definition of
-        the Bezier curve can be obtained by calling the spline property.
-
-        Alternative implementation:
-            Retrieve the knot vector of the spline.
-            ``t = self.spline[0]``
-
-            Returns:
-                np.ndarray: Knot vector of the spline.
-        """
-        knot_vector = np.hstack(
-            [
-                [0.0] * (self.degree + 1),
-                [1.0] * (self.degree + 1)
-            ]
-        )
-        return knot_vector
-
-    def evaluate_at(self, u: Union[float, np.ndarray], dtype=np.float64) -> np.ndarray:
+    def evaluate_at(self, u: Union[float, np.ndarray], dtype=np.float64) -> Point2D:
         """
         Evaluate the curve at specified parameter values ``u``.
 
@@ -735,826 +453,330 @@ class  SplevBezier(ParametricCurve):
                 the curve.
 
         Returns:
-            ndarray: The evaluated point(s) on the spline.
+            Point2D: The evaluated point [x, y] for scalar ``u``, else the
+                points with shape [N, 2].
         """
-        return np.asarray(si.splev(u, self.spline, der=0), dtype=dtype).T.view(Point2D)
+        points = (self.bernstein_basis(u, self.degree) @ self._control_points).astype(dtype)
+        return (points[0] if np.ndim(u) == 0 else points).view(Point2D)
 
     def first_deriv_at(self, u: Union[float, np.ndarray], dtype=np.float64) -> np.ndarray:
         """
         Evaluate the curve's first derivative(s) at specified parameter values
         ``u``.
 
+        The derivative of a Bezier curve of degree n is the Bezier curve of
+        degree n - 1 with control points n (P_{i+1} - P_i), and is evaluated
+        as such.
+
         Args:
             u (float or array-like): Parameter value(s) at which to evaluate
-                the curve.
+                the derivative.
 
         Returns:
-            ndarray: The evaluated point(s) on the spline.
+            ndarray: dB/du with shape [2] for scalar ``u``, else [N, 2].
         """
-        return np.asarray(si.splev(u, self.spline, der=1), dtype=dtype).T
+        hodograph = Bezier(self.degree * np.diff(self._control_points, axis=0))
+        return np.asarray(hodograph.evaluate_at(u, dtype=dtype))
 
     def second_deriv_at(self, u: Union[float, np.ndarray], dtype=np.float64) -> np.ndarray:
         """
         Evaluate the curve's second derivative(s) at specified parameter values
         ``u``.
 
+        Evaluated as the Bezier curve of degree n - 2 with control points
+        n (n - 1) (P_{i+2} - 2 P_{i+1} + P_i), see `first_deriv_at`. Zero for
+        a straight line (n = 1).
+
         Args:
             u (float or array-like): Parameter value(s) at which to evaluate
-                the curve.
+                the derivative.
 
         Returns:
-            ndarray: The evaluated point(s) on the spline.
+            ndarray: d2B/du2 with shape [2] for scalar ``u``, else [N, 2].
         """
-        return np.asarray(si.splev(u, self.spline, der=2), dtype=dtype).T
-
-    @classmethod
-    def from_control_points(cls, control_points):
-        """
-        Create an instance of the class from control points.
-        Really just calls the constructor.
-
-        Args:
-            control_points (np.ndarray): Control points for the spline.
-
-        Returns:
-            SplevCBezier: Instance of the class with the provided control points.
-        """
-        assert control_points.ndim == 2 and control_points.shape[1] == 2, \
-            "Control points must be a 2D array with shape (n, 2)."
-        return cls(control_points)
+        if self.degree < 2:
+            return np.zeros_like(np.asarray(self.evaluate_at(u, dtype=dtype)))
+        hodograph = Bezier(
+            self.degree * (self.degree - 1) * np.diff(self._control_points, n=2, axis=0)
+        )
+        return np.asarray(hodograph.evaluate_at(u, dtype=dtype))
 
     @classmethod
     def fit(
         cls,
         points: np.ndarray,
-        n_control_points: int = None,
-        control_point_spacing: str | None = None,
-        start_clamp: None | Tuple[str | np.ndarray , str] = ('data', 'replace'),
-        end_clamp: None | Tuple[str | np.ndarray , str] = ('data', 'replace'),
-        w_damping: float = 1e-1,
-        damping_type: str = 'deriv',
-        verbose: bool = False,
-        method: str | None = "SLSQP",
-        constraints: Optional[List[dict]] = None,
-        **kwargs,
-    ):
-        """Fit a Bézier curve to the given points using a B-spline representation.
+        control_point_x: np.ndarray,
+        fixed_y: dict[int, float] | None = None,
+    ) -> "Bezier":
+        """Fit the y-values of the control points by linear least squares.
+
+        With the x-values of the control points fixed and non-decreasing,
+        x(u) is a fixed monotonic function, so every data point has a known
+        curve parameter u_k with x(u_k) = x_k (interpolated on a fine grid).
+        The y-values of the control points then enter linearly, and the fit
+        is a linear least-squares problem. Fixed y-values (e.g. of the end
+        points) are moved to the right-hand side.
+
+        Math:
+            u_k: x(u_k) = x_k,  x(u) = sum_i b_{i,n}(u) X_i
+            Y* = argmin_Y sum_k (sum_i b_{i,n}(u_k) Y_i - y_k)^2
 
         Args:
-            points (np.ndarray):
-                Input coordinates for fitting the curve.
-
-            n_control_points (int):
-                Number of control points to fit.
-
-            control_point_spacing (str or np.ndarray):
-                A string defining the type of control_point_spacing used or None.
-                Defaults to "cosine".
-
-            w_damping (float):
-                Weight for the damping term in the optimization objective.
-                Defaults to 1e-3.
-
-            verbose (bool):
-                Whether to print additional optimization result information.
-                Defaults to False.
-
-            method (str):
-                scipy.optimize.minimize optimization method to use.
+            points (np.ndarray): Data points [N, 2], with x within the range
+                of ``control_point_x``.
+            control_point_x (np.ndarray): x-values of the control points
+                [n + 1], non-decreasing.
+            fixed_y (dict[int, float], optional): y-values of control points
+                that are not fitted, as {index: y}. Defaults to None (all
+                fitted).
 
         Returns:
-            SplevBezier: Fitted Bézier curve.
-
-        Notes:
-            The main difference between "replace" and "append" for the end
-            points is that "replace" means they are still part of the potential
-            control_point_spacing definition, while "append" means they are not included in
-            this control_point_spacing, but added to the existing control_point_spacing.
-            If control_point_spacing is not defined or free, none of this matters.
-
-            this cost me my sanity
+            Bezier: Fitted curve.
         """
-        if n_control_points is None and control_point_spacing is None:
-            raise ValueError(
-                "Either n_control_points or control_point_spacing must be specified."
-            )
-        if points.ndim != 2 or points.shape[1] != 2:
-            raise ValueError("points must be a 2D array with shape (N, 2).")
+        points = np.asarray(points, dtype=float)
+        control_point_x = np.asarray(control_point_x, dtype=float)
+        if np.any(np.diff(control_point_x) < 0.0):
+            raise ValueError("control_point_x must be non-decreasing")
+        degree = len(control_point_x) - 1
 
-        if n_control_points is not None:
-            if isinstance(control_point_spacing, np.ndarray):
-                raise ValueError(
-                    "If n_control_points is specified, control_point_spacing "
-                    "must be a string defining type of spacing, not an array."
-                )
-            variable_control_points = n_control_points
-            for clamp in [start_clamp, end_clamp]:
-                if clamp is not None and clamp[1] == 'append':
-                    # total number of control points is increased by 1
-                    variable_control_points -= 1
+        # curve parameter of every data point: invert the monotonic x(u)
+        u_grid = np.linspace(0.0, 1.0, 100001)
+        x_grid = cls.bernstein_basis(u_grid, degree) @ control_point_x
+        basis = cls.bernstein_basis(np.interp(points[:, 0], x_grid, u_grid), degree)  # [N, n + 1]
 
-        # if control_point_spacing is not None:
-        if isinstance(control_point_spacing, np.ndarray):
-            n_control_points = len(control_point_spacing)
-
-        # ---- define the start point ----
-        if start_clamp is not None:
-            assert isinstance(start_clamp, tuple) and len(start_clamp) == 2, \
-                "start_clamp must be a tuple of (location, mode)."
-            assert start_clamp[1] in {'replace', 'append'}, \
-                "start_clamp mode must be either 'replace' or 'append'."
-            location, _ = start_clamp
-            if isinstance(location, str):
-                if location in {'data'}:
-                    start_point = points[0]
-                elif location in {'origin', '0', '0,0'}:
-                    start_point = Point2D([0, 0])
-                else:
-                    raise NotImplementedError(
-                        f"Unknown start_clamp location: {location}. "
-                        "Use 'data', 'origin', or a 2D (Point2D) array."
-                    )
-            elif isinstance(location, (np.ndarray, tuple, list)):
-                start_point = np.asarray(location).view(Point2D)
-                assert location.shape == (2,), \
-                    "start_clamp must be a 2D array with shape (2,)."
-        else:
-            # if no start point is defined, use the first point for control_point_spacing
-            start_point = points[0]
-
-        # ---- define the end point ----
-        if end_clamp is not None:
-            assert isinstance(end_clamp, tuple) and len(end_clamp) == 2, \
-                "end_clamp must be a tuple of (location, mode)."
-            assert end_clamp[1] in {'replace', 'append'}, \
-                "end_clamp mode must be either 'replace' or 'append'."
-            location, _ = end_clamp
-            if isinstance(location, str):
-                if location in {'data'}:
-                    end_point = points[-1]
-                elif location in {'1', '1,0'}:
-                    end_point = Point2D([1, 0])
-            elif isinstance(location, (np.ndarray, tuple, list)):
-                end_point = np.asarray(location).view(Point2D)
-                assert location.shape == (2,), \
-                    "end_clamp must be a 2D array with shape (2,)."
-        else:
-            # if no end point is defined, use the last point for control_point_spacing
-            end_point = points[-1]
-
-        # ---- account for appended endpoints ----
-        # if points are appended, account for that in the number of control
-        # points, as these should be excluded from the initial guess, but not
-        # influence the defined control_point_spacing (if it is defined)
-        # variable_control_points = n_control_points
-        # for clamp in [start_clamp, end_clamp]:
-        #     if clamp is not None and clamp[1] == 'append':
-        #         # total number of control points is increased by 1
-        #         n_control_points += 1
-
-        # ---- define init guess ----
-        # includes both x and y values. If only y values are used, the x values
-        # are taken out of the guess in the next step and replaced with control_point_spacing
-        init_guess = points[
-            np.linspace(0, len(points) - 1, variable_control_points, dtype=int)
-        ]
+        # fixed values move to the right-hand side
+        y_control = np.zeros(degree + 1)
+        free = np.ones(degree + 1, dtype=bool)
+        for index, value in (fixed_y or {}).items():
+            y_control[index] = value
+            free[index] = False
+        rhs = points[:, 1] - basis[:, ~free] @ y_control[~free]
+        y_control[free] = np.linalg.lstsq(basis[:, free], rhs, rcond=None)[0]
+        return cls(np.column_stack([control_point_x, y_control]))
 
 
-        # ---- check control_point_spacing and adjust guess ----
-        if control_point_spacing is not None:
-            # x-locations are fixed so only y values matter
-            init_guess = init_guess[:, 1]
-            if isinstance(control_point_spacing, np.ndarray):
-                x_control_points = control_point_spacing
-            elif isinstance(control_point_spacing, str):
-                match control_point_spacing:
-                    case "cosine":
-                        x_control_points = cosine_spacing(start_point[0], end_point[0], variable_control_points)
-                    case "linear":
-                        x_control_points = np.linspace(start_point[0], end_point[0], variable_control_points)
-                    case "chebyshev":
-                        x_control_points = chebyshev_nodes(start_point[0], end_point[0], variable_control_points)
-                    case _:
-                        raise ValueError("Invalid control_point_spacing method.")
-            else:
-                raise ValueError(
-                    "control_point_spacing must be a numpy array or a string ('cosine', 'linear', 'chebyshev')."
-                )
+class ExplicitCurve(Curve):
+    """Abstract base class for explicit curves y(x).
 
-        # ---- account for replaced endpoints ----
-        # now with control_point_spacing and init guess defined with potential appended points
-        # taken into account, the next step is to adjust the number of control
-        # points and the initial guess if the ends are defined to be replaced
-        # instead of appended.
-        if start_clamp is not None and start_clamp[1] == 'replace':
-            variable_control_points -= 1
-            init_guess = init_guess[1:]
-            if control_point_spacing is not None:
-                x_control_points = x_control_points[1:]
-        if end_clamp is not None and end_clamp[1] == 'replace':
-            variable_control_points -= 1
-            init_guess = init_guess[:-1]
-            if control_point_spacing is not None:
-                x_control_points = x_control_points[:-1]
+    An explicit curve gives the ordinate as a function of the chordwise
+    location, y = f(x), on the normalized chord x in [0, 1]. The location ``x``
+    is therefore also the curve parameter: evaluation, derivatives and the
+    geometric quantities derived from them all take ``x``. This is the
+    counterpart of `ParametricCurve`, where points are evaluated at a curve
+    parameter ``u``.
 
-        # ---- extra ----
-        # little warning if there are too few points for the number of control points
-        # if len(points) <= 2 * n_control_points:
-        #     warning(
-        #         f"Few datapoints for the chosen number of control points, might lead to poor fitting."
-        #         f"\n trying to fit {len(points)} points using {n_control_points} control points, "
-        #         f"while recommended would be at most {len(points)//2}."
-        #     )
-        if n_control_points > len(points):
-            # check b707b
-            # raise ValueError(
-            warning(
-                f"Number of control points ({n_control_points}) must be less than (or equal, apparently) the number of points ({len(points)})."
-                f"\n Otherwise, the curve will be overfitted."
-            )
-
-        # ---- Now the actual fitting ----
-        def objective(flat_control_points: np.ndarray) -> np.ndarray:
-            """Objective function for control point fitting optimization.
-
-            Args:
-                flat_control_points (array): flattened control points.
-
-            Returns:
-                np.ndarray: residuals between data points and curve points.
-            """
-            if control_point_spacing is not None:
-                # zip x and y values
-                control_points = np.column_stack((x_control_points, flat_control_points))
-            else:
-                # unflatten the control points
-                control_points = flat_control_points.reshape(-1, 2)
-
-            if start_clamp is not None:
-                control_points = np.vstack((start_point, control_points))
-            if end_clamp is not None:
-                control_points = np.vstack((control_points, end_point))
-
-            curve = cls(control_points).evaluate_at(np.linspace(0, 1, 1000))
-            curve_kdtree = KDTree(curve)
-            distances, _ = curve_kdtree.query(points)
-
-            # control point location regularization to penalize oscillations
-            match damping_type:
-                case 'ydiff':
-                    # penalize based on the difference in y values
-                    smoothness_penalty = np.sum(np.diff(control_points[:,1]) ** 2)
-                case 'dist' | 'tree':
-                    # * query the KDTree to get distances of the control points to the curve
-                    smoothness_penalty = np.sum(curve_kdtree.query(control_points)[0])
-                case 'deriv':
-                    # 2nd derivative approximation
-                    smoothness_penalty = np.sum(
-                        np.linalg.norm(
-                            control_points[:-2] - 2*control_points[1:-1] + control_points[2:],
-                            axis=1
-                        )**2
-                    ) / (
-                        len(control_points) * (control_points[:,1].max() - control_points[:,1].min())
-                    )
-                case _:
-                    raise ValueError(
-                        f"Invalid damping type: {damping_type}. "
-                        + "Choose 'ydiff', 'dist', or 'deriv'."
-                    )
-            return np.sum(distances)**2 + w_damping * smoothness_penalty
-
-        result = opt.minimize(
-            objective,
-            init_guess.ravel(),
-            method=method,
-            options={
-                'maxiter': 1000,
-                'disp': verbose,
-                'ftol': 1e-12,
-                },
-            constraints=constraints,
-        )
-
-        if control_point_spacing is not None:
-            control_points = np.column_stack((x_control_points, result.x))
-        else:
-            control_points = result.x.reshape(-1, 2)  # unflatten
-
-        if start_clamp is not None:
-            control_points = np.vstack((start_point, control_points))
-        if end_clamp is not None:
-            control_points = np.vstack((control_points, end_point))
-
-        if verbose:
-            print(result)
-
-        elif result.success and result.fun > 2e-2:
-            # ! this looks like it didnt go well, check the result
-            print("Result fun value is high, indicating a poor fit.")
-            test = cls(control_points, points)
-            test.plot()
-            plt.plot(*points.T, 'o', label='data points')
-            # breakpoint()
-        # if not result.success:
-            raise ValueError(
-                f"failed to find control points, \n"
-                + f"{result.message}"
-                )
-
-        return cls(control_points, points)
-
-
-class SplevCBezier(BSpline2D):
-    """Airfoil Surface `Composite Bezier` B-spline.
-    Represents a B-spline curve (defined by tck tuple), which mimics a composite
-    Bezier (CBezier) curve, clamped at the endpoints (x=1) and the leading
-    edge (x=0, y=0).
-
-    Refs:
-        https://math.stackexchange.com/questions/2960974/convert-continuous-bezier-curve-to-b-spline
-
-    Use fit method to fit the curve to a set of airfoil coordinate points in
-    selig format.
+    Subclasses implement `ordinate_at`, `first_deriv_at` and `second_deriv_at`
+    (y, dy/dx and d2y/dx2, each with shape [N]) and set ``eps``. Point
+    evaluation, tangent, normal, curvature and radius are shared. Used by the
+    CST/Kulfan (`CSTCurve`, `KulfanModifiedCST`) and PARSEC (`PARSECCurve`)
+    parameterizations.
     """
-    def __init__(
-        self,
-        tck: Tuple[np.ndarray, np.ndarray, int],
-        points: np.ndarray = None,
-    ):
-        """
-        Initialize an AirfoilBezier instance.
+
+    @staticmethod
+    def _ensure_1d(x: np.ndarray | float) -> np.ndarray:
+        """Convert scalar/array input into a one-dimensional NumPy array.
+
+        This helper enforces a uniform input layout for all evaluation methods.
+
+        Math:
+            scalar -> shape [1]
+            vector -> shape [N]
 
         Args:
-            control_points (np.ndarray): Control points defining the airfoil curve.
-            points (np.ndarray, optional): Input coordinates for fitting the
-            curve.
-
-        Raises:
-            ValueError: knot vector is not non-decreasing.
-            ValueError: number of knots does not match number of control points.
-            ValueError: degree and number of control points do not match.
-        """
-        self.spline = list(tck) if isinstance(tck, tuple) else tck
-        self.points = points
-        self._validate_degree_and_knots()
-
-    def _validate_degree_and_knots(self):
-        # Get the sorted list of unique knots and calculate the number of segments
-        unique_knots = sorted(set(self.knots))
-        unique_knots, unique_knots_counts = np.unique(self.knots, return_counts=True)
-        n_segments = len(unique_knots) - 1  # n segments if there are n+1 distinct knots
-
-        if type(self.spline) is not list:
-            raise ValueError(
-                f"spline must be a list of (t, c, k) tuples."
-                f"Got {type(self.spline)} instead."
-            )
-
-        # Validate monotonicity of knot vector
-        if not all(self.knots[i] <= self.knots[i + 1] for i in range(len(self.knots) - 1)):
-            raise ValueError("Knot vector must be non-decreasing.")
-
-        # Validate number of knots
-        if len(self.knots) != self.n_control_points + self.degree + 1:
-            raise ValueError(
-                f"Invalid number of knots. {len(self.knots)} provided but {self.n_control_points + self.degree + 1} required"
-            )
-
-        # Validate multiplicity for the first knot (should be degree+1)
-        first_mult = unique_knots_counts[0]
-        if first_mult != self.degree + 1:
-            raise ValueError(
-                f"First knot ({unique_knots[0]}) has multiplicity {first_mult}, "
-                f"expected {self.degree + 1}."
-            )
-
-        # Validate multiplicity for the last knot (should be degree+1)
-        last_mult = unique_knots_counts[-1]
-        if last_mult != self.degree + 1:
-            raise ValueError(f"Last knot ({unique_knots[-1]}) has multiplicity {last_mult}, "
-                            f"expected {self.degree + 1}.")
-
-        # Validate multiplicity for each interior knot (should be exactly degree)
-        for knot in unique_knots[1:-1]:
-            mult = unique_knots_counts[unique_knots.tolist().index(knot)]
-            if mult != self.degree:
-                raise ValueError(f"Interior knot ({knot}) has multiplicity {mult}, expected {self.degree}.")
-
-        # validate the total length of the knot vector.
-        # For a clamped B-spline with (nd + 1) control points (n segments of degree d) the number
-        # of knots should be: (nd+1) + degree + 1 = d*(n+1) + 2.
-        expected_length = self.degree * (n_segments + 1) + 2
-        if len(self.knots) != expected_length:
-            raise ValueError(f"Knot vector length is {len(self.knots)}, expected {expected_length} "
-                            f"for {n_segments} segments and degree {self.degree}.")
-
-    @property
-    def tck(self):
-        """
-        Retrieve the spline representation (tck tuple). Just a pointer.
-
-        The tck format consists of:
-            - t: Knot vector (non-decreasing sequence).
-            - c: Control points.
-            - k: Degree of the spline.
+            x (np.ndarray | float): Scalar or one-dimensional input.
 
         Returns:
-            tuple: A tuple (t, c, k) representing the spline.
+            np.ndarray: One-dimensional float array.
         """
-        return self.spline
-
-    @property
-    def knots(self):
-        """
-        Retrieve the knot vector of the spline.
-
-        The knot vector must be non-decreasing. This method validates the monotonicity
-        before returning the knot vector.
-
-        Returns:
-            list or ndarray: Knot vector of the spline.
-        """
-        return self.spline[0]
-
-    @knots.setter
-    def knots(self, value):
-        """
-        Set the knot vector of the spline.
-
-        Args:
-            value (list or ndarray): New knot vector to set.
-        """
-        self.spline[0] = value
-        self._validate_degree_and_knots()
-
-    # @property
-    # def control_points(self):
-    #     """
-    #     Retrieve the control points of the spline.
-
-    #     Returns:
-    #         ndarray: An array of control points for the spline.
-    #     """
-    #     return self.spline[1].T
-
-    # @control_points.setter
-    # def control_points(self, value):
-    #     """
-    #     Set the control points of the spline.
-
-    #     Args:
-    #         value (ndarray): New control points to set.
-    #     """
-    #     self.spline[1] = value.T if value.shape[1] == 2 else value
-    #     self._validate_degree_and_knots()
-
-    @property
-    def degree(self):
-        """
-        Retrieve the degree of the spline.
-
-        The degree defines the polynomial order of the spline segments.
-
-        Returns:
-            int: The degree of the spline.
-        """
-        return self.spline[2]
-
-    @property
-    def n_control_points(self):
-        """
-        Retrieve the number of control points in the spline.
-
-        Returns:
-            int: The number of control points.
-        """
-        return len(self.control_points)
-
-    @property
-    def upper_control_points(self) -> np.ndarray:
-        """Retrieve the upper control points of the spline."""
-        return self.control_points[self.n_control_points//2::-1]
-
-    @property
-    def lower_control_points(self) -> np.ndarray:
-        """Retrieve the upper control points of the spline."""
-        return self.control_points[self.n_control_points//2:]
-
-    def resampled_points(self, n_points: int = 199) -> np.ndarray:
-        """
-        Resample the spline at cosine spaced locations, focussed around leading
-        and trailing edge.
-
-        Args:
-            n_points (int): Number of points to sample along the spline.
-
-        Returns:
-            ndarray: Resampled points on the spline.
-        """
-        if n_points % 2 == 0:
-            raise ValueError(
-                "n_points must be odd to avoid duplicate leading edge."
-            )
-        return self.evaluate_at(
-            np.hstack([
-                cosine_spacing(0, 0.5, n_points//2+1),
-                cosine_spacing(0.5, 1, n_points//2+1)[1:]
-            ])
-        )
+        arr = np.asarray(x, dtype=float)
+        if arr.ndim == 0:
+            return arr.reshape(1)
+        if arr.ndim == 1:
+            return arr
+        raise ValueError("Input x must be scalar or 1D array")
 
     @classmethod
-    def from_control_points(cls, control_points):
-        """
-        Create an instance of the class from control points.
+    def _prepare_input(cls, x: np.ndarray | float) -> np.ndarray:
+        """Validate and normalize chordwise input coordinates.
+
+        Explicit curves in this package are defined only on the normalized
+        chord interval [0, 1]. A classmethod, so it can also be used before a
+        curve exists (e.g. to build a design matrix for a fit).
+
+        Math:
+            x in [0, 1]
 
         Args:
-            control_points (np.ndarray): Control points for the spline.
+            x (np.ndarray | float): Chordwise location(s).
 
         Returns:
-            SplevCBezier: Instance of the class with the provided control points.
+            np.ndarray: One-dimensional validated x array.
         """
-        assert control_points.ndim == 2 and control_points.shape[1] == 2, \
-            "Control points must be a 2D array with shape (n, 2)."
-        degree = (len(control_points) - 1) // 2
-        knot_vector = np.hstack(
-            [
-            [0.0] * (degree + 1),
-            [0.5] * (degree),
-            [1.0] * (degree + 1)
-            ]
-        )
-        return cls([knot_vector, control_points.T, degree])
+        x = cls._ensure_1d(x)
+        if np.any(x < 0.0) or np.any(x > 1.0):
+            raise ValueError("x must be in the range [0, 1]")
+        return x
 
-    @classmethod
-    def fit(
-        cls,
-        points: np.ndarray,
-        n_control_points: int = 12,
-        control_point_spacing: str | np.ndarray = "linear",
-        w_damping: float = 1e-3,
-        w_overlap: float = 1e3,
-        clamp_origin: bool = True,
-        verbose: bool = False,
-        damping_type: str = 'deriv'
-    ) -> BSpline2D:
-        """
-        Fit an Bspline-based composite bezier curve through given airfoil
-        coordinates. (Bspline which mimics a composite Bezier curve)
+    def ordinate_at(self, x: np.ndarray | float) -> np.ndarray:
+        """Evaluate ordinate values y(x) as a 1D array.
 
-        knot vector for a composite bezier curve:
-        - endpoints are clamped using multiplicity of (degree + 1)
-        - middle knot (leading edge) is clamped using multiplicity (degree)
-        - knot value is kept at 0.5, so evaluating at u = 0.5 should always
-        return the leading edge
-        - evaluating [0, 0.5[ should return the upper surface,
-        ]0.5, 1] the lower surface
+        Each parameterization defines its own ordinate function; the shared
+        `__call__` and `evaluate_at` interfaces are built on top of it.
 
-        Refs:
-            https://math.stackexchange.com/questions/2960974/convert-continuous-bezier-curve-to-b-spline
+        Math:
+            y = f(x)
 
         Args:
-            points (np.ndarray):
-                Input airfoil points of shape (m, 2). Must follow the order:
-                trailing edge -> upper surface -> leading edge -> lower surface
-                -> trailing edge.
-
-            n_control_points (int):
-                Number of control points per airfoil surface. Total number of
-                control points will be 2*n+1, n for the upper surface, n for the
-                lower surface, and one explicitly in the origin (leading edge).
-
-            control_point_spacing (np.ndarray or str):
-                Predefined x-locations for control points in array (from [0,1],
-                without repeated points), or a string defining the type of
-                control_point_spacing used.
-                Defaults to "cosine".
-
-            w_damping (float):
-                Weight for the damping term in the optimization objective.
-                Defaults to 1e-3.
-
-            w_overlap (float):
-                Weight for the overlap penalty in the optimization objective.
-                Defaults to 1e-3.
-
-            clamp_origin (bool):
-                If True, the leading edge is clamped to the origin.
-                This requires normalized input data
-                Defaults to True.
-
-            return_results (bool): If True, return the optimization results.
+            x (np.ndarray | float): Chordwise location(s) in [0, 1].
 
         Returns:
-            AirfoilBezier: Fitted airfoil-specific Bézier curve.
+            np.ndarray: Ordinate values with shape [N].
         """
-        # First redefine some of the parameters needed
-        # The degree is per definition:
-        degree = n_control_points - 1
+        raise NotImplementedError
 
-        # input number of ctrl points is control points per bezier part,
-        # so both upper and lower surface have the defined number of ctrl points
-        # Note: this still includes the leading edge point for both surfaces
-        n_control_points_per_side = n_control_points
+    def __call__(self, x: float | np.ndarray) -> float | np.ndarray:
+        """Evaluate the ordinate y(x) with scalar/array semantic preservation.
 
-        # Considering leading edge control point is fixed, not all are optimized
-        variables_per_side = n_control_points_per_side - 1
+        This method is kept as a convenience alias for compatibility. The
+        canonical geometry API entry point remains `evaluate_at`.
 
-        # The actual total number of control points for the entire surface is
-        # twice the number of points per side, but remember to remove duplicated
-        # leading edge control point
-        n_control_points = n_control_points * 2 - 1
+        Math:
+            y = f(x)
 
-        # The knot vector for a composite bezier curve.
-        # The knot value (leading edge) is fixed at 0.5
-        knot_vector = np.hstack(
-            [
-            [0.0] * (degree + 1),
-            [0.5] * (degree),
-            [1.0] * (degree + 1)
-            ]
-        )
+        Args:
+            x (float | np.ndarray): Chordwise location(s).
 
-        # Validate input points
-        if points.ndim != 2 or points.shape[1] != 2:
-            raise ValueError("points must be a 2D array with shape (m, 2).")
+        Returns:
+            float | np.ndarray: Scalar for scalar input, else vector [N].
+        """
+        scalar_input = np.asarray(x).ndim == 0
+        y = self.ordinate_at(x)
+        return float(y[0]) if scalar_input else y
 
-        # Check if there are enough points to fit the curve
-        if len(points) < n_control_points:
-            raise ValueError(
-                "Number of input points must be >= (2 * len(n_control_points) + 1)."
-                + f"\n Got {len(points)} points, expected at least {2 * len(n_control_points) + 1} for a curve with {n_control_points}."
-            )
+    def evaluate_at(self, x: np.ndarray | float) -> Point2D:
+        """Evaluate and return geometric points [x, y(x)].
 
-        # Check how control_point_spacing is defined, and generate x values accordingly
-        if isinstance(control_point_spacing, np.ndarray):
-            x_control_points = control_point_spacing
+        This convenience method is used by curve and airfoil utilities that
+        operate on explicit coordinate arrays.
 
-        elif isinstance(control_point_spacing, str):
-            # if the curve is not clamped to the origin, control point control_point_spacing
-            # must account for the non-normalized input data
-            if not clamp_origin:
-                x_values = points.T[0]
-                x_min = x_values.min()
-                x_max = x_values.max()
-            else:
-                x_min = 0
-                x_max = 1
-            match control_point_spacing:
-                case "cosine":
-                    x_control_points = cosine_spacing(x_min, x_max, variables_per_side)
-                case "linear":
-                    x_control_points = np.linspace(x_min, x_max, variables_per_side)
-                case "chebyshev":
-                    x_control_points = chebyshev_nodes(x_min, x_max, variables_per_side )
+        Math:
+            p_i = [x_i, y(x_i)]
 
+        Args:
+            x (np.ndarray | float): Chordwise location(s).
 
-        # initial guesses for y values are taken from data points
-        init_guess = points[
-            # indexing linearly spaced points from the input data
-            np.linspace(
-                0, len(points) - 1,
-                # need 2x the number of variables per side
-                variables_per_side * 2,
-                # indeces must be integers
-                dtype=int
-            # indexing only the y values
-            ),1
-            # double values to move control points outward (arbitrary)
-            ] * 2
+        Returns:
+            Point2D: Point array with shape [N, 2].
+        """
+        x_vec = self._prepare_input(x)
+        y_vec = self.ordinate_at(x_vec)
+        return np.column_stack([x_vec, y_vec]).view(Point2D)
 
-        # # alternate fixed initial guesses. While this should be the safer
-        # # approach, it does not always work as well as the sampled guess.
-        # init_guess = np.concatenate((
-        #     [0.2] * variables_per_side,
-        #     [-0.2] * variables_per_side,
-        # ))
+    def find_u(self, points: np.ndarray) -> np.ndarray:
+        """Return the curve parameter of point(s) on the curve.
 
-        def combine_x_y(y_values):
-            """
-            Combine fixed x-values with optimized y-values into control points.
-            Args:
-                y_values (np.ndarray): Optimized y-values (concatenated upper and lower).
+        For an explicit curve the parameter is the chordwise location itself,
+        so this returns the x-coordinates. It mirrors `ParametricCurve.find_u`,
+        so code that evaluates curve quantities at a given point (e.g. the
+        curvature at an airfoil crest) works for both kinds of curves.
 
-            Returns:
-                np.ndarray: Complete control points, including clamped leading edge.
-            """
-            y_upper, y_lower = np.split(y_values, 2)
-            control_points = np.vstack((
-                np.column_stack((x_control_points[::-1], y_upper)),  # Upper surface
-                [0, 0],                                              # Leading edge (clamped)
-                np.column_stack((x_control_points, y_lower)),        # Lower surface
-            ))
-            return control_points.view(Point2D)
+        Math:
+            u = x
 
-        def objective(y_values: np.ndarray) -> np.ndarray:
-            """Objective function for control point fitting optimization.
+        Args:
+            points (np.ndarray): Point(s) [x, y] with shape [2] or [N, 2].
 
-            Args:
-                y_values (np.ndarray): y values of control points to be found.
+        Returns:
+            np.ndarray: Curve parameter(s) with shape [N].
+        """
+        return np.atleast_2d(points)[:, 0]
 
-            Returns:
-                np.ndarray: residuals between data points and curve points, or
-                    the L2 norm of residuals depending on the chosen method.
-            """
-            control_points = combine_x_y(y_values)
+    def tangent_at(self, x: float | np.ndarray) -> np.ndarray:
+        """Compute normalized tangent vectors of the graph y(x).
 
-            # create spline definition
-            tck = (knot_vector, control_points.T, degree)
+        The tangent for each x is formed from [1, y'(x)] and normalized.
 
-            # get a dens evaluation of the curve to create a KDTree
-            curve = cls(tck).evaluate_at(np.linspace(0, 1, 5000))
+        Math:
+            t = [1, y'] / sqrt(1 + y'^2)
 
-            # query the KDTree to get distances to the input data points
-            distances, _ = KDTree(curve).query(points)
+        Args:
+            x (float | np.ndarray): Chordwise location(s).
 
-            # Penalize oscillations in y values
-            match damping_type:
-                case 'ydiff':
-                    # penalize based on the difference in y values
-                    smoothness_penalty = np.sum(np.diff(y_values) ** 2)
-                case 'dist' | 'tree':
-                    # * query the KDTree to get distances of the control points to the curve
-                    smoothness_penalty = np.sum(KDTree(curve).query(control_points)[0])
-                case 'deriv':
-                    # 2nd derivative approximation
-                    smoothness_penalty = np.sum(
-                        np.linalg.norm(
-                            control_points[:-2] - 2*control_points[1:-1] + control_points[2:],
-                            axis=1
-                        )**2
-                    ) / (
-                        len(control_points) * (control_points[:,1].max() - control_points[:,1].min())
-                    )
-                case _:
-                    raise ValueError(
-                        f"Invalid damping type: {damping_type}. "
-                        + "Choose 'ydiff', 'dist', or 'deriv'."
-                    )
+        Returns:
+            np.ndarray: Tangent vector(s), shape [2] or [N, 2].
+        """
+        scalar_input = np.asarray(x).ndim == 0
+        x_vec = self._prepare_input(x)
+        dy = self.first_deriv_at(x_vec)
+        mag = np.sqrt(1.0 + dy**2)
+        tangent = np.column_stack([np.ones_like(dy) / mag, dy / mag])
+        return tangent[0] if scalar_input else tangent
 
-            # Penilize corssover / intersection of upper and lower surface
-            overlap_penalty = np.sum(
-                np.maximum(
-                    0,
-                    - cls(tck).evaluate_at(np.linspace(0, 0.2, 2000)).T[1]
-                    + cls(tck).evaluate_at(np.linspace(0.8, 1, 2000)).T[1][::-1]
-                )
-            ) ** 2
+    def normal_at(self, x: float | np.ndarray, direction: str = "outward") -> np.ndarray:
+        """Compute normalized normal vectors of the graph y(x).
 
-            # final objective is the square of the sum of the distances,
-            # plus the smoothness and overlap penalties
-            return (
-                np.sum(distances)**2
-                + w_damping * smoothness_penalty
-                + w_overlap * overlap_penalty
-            )
+        The default outward convention applies a +90 degree rotation of the
+        tangent [1, y'].
 
-        # Define constraints for optimization
-        constraints = [
-                {
-                    # Trailing edge points must have symmetric y values
-                    # This helps properly define the trialing edge
-                    "type": "eq",
-                    "fun": lambda y: y[0] + y[-1]  # = 0
-                },
-                {
-                    # Upper trailing edge point must have y >= 0
-                    # Probably redundant, but just to be sure
-                    "type": "ineq",
-                    "fun": lambda y: y[0]  # >= 0
-                }
-            ]
+        Math:
+            n_out = [-y', 1] / sqrt(1 + y'^2)
+            n_in  = [ y',-1] / sqrt(1 + y'^2)
 
-        # Perform optimization
-        results = opt.minimize(
-            objective, init_guess,
-            constraints=constraints,
-            method="SLSQP",
-            options={
-                # "disp": True,
-                # "ftol": 1e-5,
-                "maxiter": 1000,
-                },
-            tol=1e-6
-        )
+        Args:
+            x (float | np.ndarray): Chordwise location(s).
+            direction (str): Either "outward" or "inward".
 
-        # if something groes wrong
-        if not results.success:
-            print(results)
-            raise ValueError(f"Curve fit failed: {results.message}")
+        Returns:
+            np.ndarray: Normal vector(s), shape [2] or [N, 2].
+        """
+        scalar_input = np.asarray(x).ndim == 0
+        x_vec = self._prepare_input(x)
+        dy = self.first_deriv_at(x_vec)
+        mag = np.sqrt(1.0 + dy**2)
 
-        if verbose:
-            print(results)
+        if direction == "outward":
+            normal = np.column_stack([-dy / mag, np.ones_like(dy) / mag])
+        elif direction == "inward":
+            normal = np.column_stack([dy / mag, -np.ones_like(dy) / mag])
+        else:
+            raise ValueError("direction must be 'outward' or 'inward'")
 
-        # Generate final control points
-        y_optimized = results.x
-        control_points = combine_x_y(y_optimized)
+        return normal[0] if scalar_input else normal
 
-        # return the fitted curve
-        return cls([knot_vector, control_points.T, degree], points)
+    def curvature_at(self, x: float | np.ndarray) -> np.ndarray:
+        """Compute scalar curvature of y(x).
+
+        Math:
+            kappa(x) = y''(x) / (1 + y'(x)^2)^{3/2}
+
+        Args:
+            x (float | np.ndarray): Chordwise location(s).
+
+        Returns:
+            np.ndarray: Curvature values with shape [N].
+        """
+        x_vec = self._prepare_input(x)
+        dy = self.first_deriv_at(x_vec)
+        d2y = self.second_deriv_at(x_vec)
+        return d2y / np.power(1.0 + dy**2, 1.5)
+
+    def radius_at(self, x: float | np.ndarray) -> np.ndarray:
+        """Compute radius of curvature.
+
+        Math:
+            R(x) = 1 / kappa(x)
+
+        Args:
+            x (float | np.ndarray): Chordwise location(s).
+
+        Returns:
+            np.ndarray: Radius values with shape [N], using inf at zero curvature.
+        """
+        kappa = self.curvature_at(x)
+        return np.where(np.abs(kappa) > self.eps, 1.0 / kappa, np.inf)
 
 
-class CSTCurve(Curve):
+class CSTCurve(ExplicitCurve):
     """Represent a single Class-Shape Transformation (CST) curve with NumPy.
 
     This class models a one-dimensional surface ordinate function y(x) on the
@@ -1689,49 +911,6 @@ class CSTCurve(Curve):
         """
         return getattr(self, "_fitted_points", None)
 
-    @staticmethod
-    def _ensure_1d(x: np.ndarray | float) -> np.ndarray:
-        """Convert scalar/array input into a one-dimensional NumPy array.
-
-        This helper enforces a uniform input layout for all evaluation methods.
-
-        Math:
-            scalar -> shape [1]
-            vector -> shape [N]
-
-        Args:
-            x (np.ndarray | float): Scalar or one-dimensional input.
-
-        Returns:
-            np.ndarray: One-dimensional float array.
-        """
-        arr = np.asarray(x, dtype=float)
-        if arr.ndim == 0:
-            return arr.reshape(1)
-        if arr.ndim == 1:
-            return arr
-        raise ValueError("Input x must be scalar or 1D array")
-
-    def _prepare_input(self, x: np.ndarray | float) -> np.ndarray:
-        """Validate and normalize chordwise input coordinates.
-
-        The CST formulation in this implementation is defined only for the
-        normalized chord interval [0, 1].
-
-        Math:
-            x in [0, 1]
-
-        Args:
-            x (np.ndarray | float): Chordwise location(s).
-
-        Returns:
-            np.ndarray: One-dimensional validated x array.
-        """
-        x = self._ensure_1d(x)
-        if np.any(x < 0.0) or np.any(x > 1.0):
-            raise ValueError("x must be in the range [0, 1]")
-        return x
-
     @cached_property
     def binomial_weights(self) -> np.ndarray:
         """Compute and cache binomial weights for Bernstein basis functions.
@@ -1843,44 +1022,6 @@ class CSTCurve(Curve):
         """
         x_vec = self._prepare_input(x)
         return self.class_function(x_vec) * self.shape_function(x_vec)
-
-    def __call__(self, x: float | np.ndarray) -> float | np.ndarray:
-        """Evaluate CST ordinate y(x) with scalar/array semantic preservation.
-
-        This method is kept as a convenience alias for compatibility. The
-        canonical geometry API entry point remains `evaluate_at`.
-
-        Math:
-            y = C(x) * S(x)
-
-        Args:
-            x (float | np.ndarray): Chordwise location(s).
-
-        Returns:
-            float | np.ndarray: Scalar for scalar input, else vector [N].
-        """
-        scalar_input = np.asarray(x).ndim == 0
-        y = self.ordinate_at(x)
-        return float(y[0]) if scalar_input else y
-
-    def evaluate_at(self, x: np.ndarray | float) -> Point2D:
-        """Evaluate and return geometric points [x, y(x)].
-
-        This convenience method is used by curve and airfoil utilities that
-        operate on explicit coordinate arrays.
-
-        Math:
-            p_i = [x_i, y(x_i)]
-
-        Args:
-            x (np.ndarray | float): Chordwise location(s).
-
-        Returns:
-            Point2D: Point array with shape [N, 2].
-        """
-        x_vec = self._prepare_input(x)
-        y_vec = self.ordinate_at(x_vec)
-        return np.column_stack([x_vec, y_vec]).view(Point2D)
 
     @classmethod
     def fit(
@@ -2094,90 +1235,6 @@ class CSTCurve(Curve):
             + 2.0 * self.class_first_derivative(x) * self.shape_first_derivative(x)
             + self.class_function(x) * self.shape_second_derivative(x)
         )
-
-    def tangent_at(self, x: float | np.ndarray) -> np.ndarray:
-        """Compute normalized tangent vectors of the graph y(x).
-
-        The tangent for each x is formed from [1, y'(x)] and normalized.
-
-        Math:
-            t = [1, y'] / sqrt(1 + y'^2)
-
-        Args:
-            x (float | np.ndarray): Chordwise location(s).
-
-        Returns:
-            np.ndarray: Tangent vector(s), shape [2] or [N, 2].
-        """
-        scalar_input = np.asarray(x).ndim == 0
-        x_vec = self._prepare_input(x)
-        dy = self.first_deriv_at(x_vec)
-        mag = np.sqrt(1.0 + dy**2)
-        tangent = np.column_stack([np.ones_like(dy) / mag, dy / mag])
-        return tangent[0] if scalar_input else tangent
-
-    def normal_at(self, x: float | np.ndarray, direction: str = "outward") -> np.ndarray:
-        """Compute normalized normal vectors of the graph y(x).
-
-        The default outward convention applies a +90 degree rotation of the
-        tangent [1, y'].
-
-        Math:
-            n_out = [-y', 1] / sqrt(1 + y'^2)
-            n_in  = [ y',-1] / sqrt(1 + y'^2)
-
-        Args:
-            x (float | np.ndarray): Chordwise location(s).
-            direction (str): Either "outward" or "inward".
-
-        Returns:
-            np.ndarray: Normal vector(s), shape [2] or [N, 2].
-        """
-        scalar_input = np.asarray(x).ndim == 0
-        x_vec = self._prepare_input(x)
-        dy = self.first_deriv_at(x_vec)
-        mag = np.sqrt(1.0 + dy**2)
-
-        if direction == "outward":
-            normal = np.column_stack([-dy / mag, np.ones_like(dy) / mag])
-        elif direction == "inward":
-            normal = np.column_stack([dy / mag, -np.ones_like(dy) / mag])
-        else:
-            raise ValueError("direction must be 'outward' or 'inward'")
-
-        return normal[0] if scalar_input else normal
-
-    def curvature_at(self, x: float | np.ndarray) -> np.ndarray:
-        """Compute scalar curvature of y(x).
-
-        Math:
-            kappa(x) = y''(x) / (1 + y'(x)^2)^{3/2}
-
-        Args:
-            x (float | np.ndarray): Chordwise location(s).
-
-        Returns:
-            np.ndarray: Curvature values with shape [N].
-        """
-        x_vec = self._prepare_input(x)
-        dy = self.first_deriv_at(x_vec)
-        d2y = self.second_deriv_at(x_vec)
-        return d2y / np.power(1.0 + dy**2, 1.5)
-
-    def radius_at(self, x: float | np.ndarray) -> np.ndarray:
-        """Compute radius of curvature.
-
-        Math:
-            R(x) = 1 / kappa(x)
-
-        Args:
-            x (float | np.ndarray): Chordwise location(s).
-
-        Returns:
-            np.ndarray: Radius values with shape [N], using inf at zero curvature.
-        """
-        kappa = self.curvature_at(x)
-        return np.where(np.abs(kappa) > self.eps, 1.0 / kappa, np.inf)
 
     class_first_deriv = class_first_derivative
     class_second_deriv = class_second_derivative
@@ -2638,20 +1695,297 @@ class KulfanModifiedCST(CSTCurve):
         return curve
 
 
+class PARSECCurve(ExplicitCurve):
+    """Represent a single PARSEC surface curve with NumPy.
+
+    PARSEC describes each airfoil surface by a polynomial in half-integer
+    powers of x. Its six coefficients map one-to-one onto six geometric
+    parameters of the surface: leading-edge radius, crest location, crest
+    curvature, trailing-edge ordinate and trailing-edge slope. The curve stores
+    the coefficients, which keeps evaluation and least-squares fitting linear;
+    the parameters are derived from them. Same polynomial as the torch
+    `numfoil.torch.curve.TorchPARSECCurve`.
+
+    The powers are n/2 (1/2, 1, ..., 3), a variant of Sobieczky's original
+    n - 1/2 (1/2, 3/2, ..., 11/2). Both have the x^{1/2} term for the round
+    nose and the same six parameters, but they give different shapes between
+    those conditions: fitted to 200 UIUC airfoils, the n/2 powers are 2.5
+    times more accurate (median RMS 4.7e-4 against 1.4e-3 chord).
+
+    Math:
+        y(x) = a_1 x^{1/2} + a_2 x + a_3 x^{3/2} + a_4 x^2 + a_5 x^{5/2} + a_6 x^3
+        r_le = a_1^2 / 2
+        x_z: y'(x_z) = 0,  y_z = y(x_z),  k_z = y''(x_z)
+        y_te = y(1),  dy_te = y'(1)
+
+    Args:
+        coefficients (np.ndarray): Polynomial coefficients a_1..a_6, shape [6].
+            The sign of a_1 sets the surface type (+ upper, - lower).
+    """
+
+    def __init__(self, coefficients: np.ndarray):
+        """Initialize a single PARSEC surface curve from its coefficients.
+
+        Math:
+            p = [1/2, 1, 3/2, 2, 5/2, 3]  (exponents of x)
+
+        Args:
+            coefficients (np.ndarray): Polynomial coefficients with shape [6].
+
+        Returns:
+            None: Attributes are stored on the instance.
+        """
+        coeffs = np.asarray(coefficients, dtype=float).reshape(-1)
+        if coeffs.size != 6:
+            raise ValueError("PARSEC curves have exactly 6 coefficients")
+
+        self.coefficients = coeffs
+        self.exponents = np.arange(1, 7, dtype=float) / 2.0
+        self.eps = np.finfo(float).eps
+
+    @classmethod
+    def from_parameters(
+        cls,
+        r_le: float,
+        x_z: float,
+        y_z: float,
+        k_z: float,
+        y_te: float,
+        dy_te: float,
+        surface_type: Literal["upper", "lower"],
+    ) -> "PARSECCurve":
+        """Build a PARSEC surface curve from its six geometric parameters.
+
+        The leading-edge radius fixes a_1; the other five conditions give a
+        linear 5x5 system for a_2..a_6 (NumPy version of
+        `TorchPARSECCurve._compute_coefficients`).
+
+        Math:
+            a_1 = s * sqrt(2 r_le),  s = +1 (upper), -1 (lower)
+            y(1) = y_te,  y'(1) = dy_te
+            y(x_z) = y_z,  y'(x_z) = 0,  y''(x_z) = k_z
+
+        Args:
+            r_le (float): Leading-edge radius.
+            x_z (float): Chordwise location of the crest.
+            y_z (float): Ordinate of the crest.
+            k_z (float): Second derivative y'' at the crest.
+            y_te (float): Trailing-edge ordinate.
+            dy_te (float): Trailing-edge slope dy/dx.
+            surface_type (Literal["upper", "lower"]): Surface the curve
+                describes; sets the sign of a_1.
+
+        Returns:
+            PARSECCurve: Curve with the matching coefficients.
+        """
+        eps = np.finfo(float).eps
+        x_z = float(np.clip(x_z, eps, 1.0 - eps))
+        sign = 1.0 if surface_type == "upper" else -1.0
+        a1 = sign * np.sqrt(2.0 * abs(r_le))
+
+        sqrt_xz = np.sqrt(x_z)
+        A = np.array([
+            [1.0, 1.0, 1.0, 1.0, 1.0],                                       # y(1)
+            [1.0, 1.5, 2.0, 2.5, 3.0],                                       # y'(1)
+            [x_z, x_z * sqrt_xz, x_z**2, x_z**2 * sqrt_xz, x_z**3],          # y(x_z)
+            [1.0, 1.5 * sqrt_xz, 2.0 * x_z, 2.5 * x_z * sqrt_xz, 3.0 * x_z**2],  # y'(x_z)
+            [0.0, 0.75 / sqrt_xz, 2.0, 3.75 * sqrt_xz, 6.0 * x_z],           # y''(x_z)
+        ])
+        b = np.array([
+            y_te - a1,
+            dy_te - 0.5 * a1,
+            y_z - a1 * sqrt_xz,
+            -0.5 * a1 / sqrt_xz,
+            k_z + 0.25 * a1 / (x_z * sqrt_xz),
+        ])
+        return cls(np.concatenate([[a1], np.linalg.solve(A, b)]))
+
+    @classmethod
+    def basis(cls, x: np.ndarray | float) -> np.ndarray:
+        """Return the PARSEC basis matrix x^p for the six exponents.
+
+        A classmethod, so the same matrix serves evaluation and the linear
+        least-squares fit in `PARSECAirfoil.fit`.
+
+        Math:
+            M_ij = x_i^{p_j},  p = [1/2, 1, 3/2, 2, 5/2, 3]
+
+        Args:
+            x (np.ndarray | float): Chordwise location(s) in [0, 1].
+
+        Returns:
+            np.ndarray: Basis matrix with shape [N, 6].
+        """
+        x = cls._prepare_input(x)
+        return np.power(x[:, None], np.arange(1, 7, dtype=float) / 2.0)
+
+    def ordinate_at(self, x: np.ndarray | float) -> np.ndarray:
+        """Evaluate ordinate values y(x) as a 1D array.
+
+        Math:
+            y(x) = sum_j a_j x^{p_j}
+
+        Args:
+            x (np.ndarray | float): Chordwise location(s) in [0, 1].
+
+        Returns:
+            np.ndarray: Ordinate values with shape [N].
+        """
+        return self.basis(x) @ self.coefficients
+
+    def first_deriv_at(self, x: float | np.ndarray) -> np.ndarray:
+        """Evaluate dy/dx for the PARSEC curve.
+
+        Singular at x = 0 (the x^{1/2} term), as for any round-nosed airfoil.
+
+        Math:
+            y'(x) = sum_j a_j p_j x^{p_j - 1}
+
+        Args:
+            x (float | np.ndarray): Chordwise location(s).
+
+        Returns:
+            np.ndarray: First derivative dy/dx with shape [N].
+        """
+        x = self._prepare_input(x)
+        return np.power(x[:, None], self.exponents - 1.0) @ (self.coefficients * self.exponents)
+
+    def second_deriv_at(self, x: float | np.ndarray) -> np.ndarray:
+        """Evaluate d2y/dx2 for the PARSEC curve.
+
+        Math:
+            y''(x) = sum_j a_j p_j (p_j - 1) x^{p_j - 2}
+
+        Args:
+            x (float | np.ndarray): Chordwise location(s).
+
+        Returns:
+            np.ndarray: Second derivative d2y/dx2 with shape [N].
+        """
+        x = self._prepare_input(x)
+        return np.power(x[:, None], self.exponents - 2.0) @ (
+            self.coefficients * self.exponents * (self.exponents - 1.0)
+        )
+
+    @property
+    def surface_type(self) -> str:
+        """Return the surface type from the sign of a_1 (the nose direction).
+
+        Math:
+            a_1 >= 0 -> "upper",  a_1 < 0 -> "lower"
+
+        Args:
+            None.
+
+        Returns:
+            str: "upper" or "lower".
+        """
+        return "upper" if self.coefficients[0] >= 0.0 else "lower"
+
+    @property
+    def leading_edge_radius(self) -> float:
+        """Return the leading-edge radius.
+
+        Math:
+            r_le = a_1^2 / 2
+
+        Args:
+            None.
+
+        Returns:
+            float: Leading-edge radius.
+        """
+        return float(0.5 * self.coefficients[0] ** 2)
+
+    @cached_property
+    def crest(self) -> Point2D:
+        """Return the crest: maximum of an upper, minimum of a lower surface.
+
+        Found by bounded scalar minimization of -y (upper) or y (lower) on
+        x in (0, 1); at the crest y'(x_z) = 0.
+
+        Math:
+            x_z = argmax_x s * y(x),  y_z = y(x_z)
+
+        Args:
+            None.
+
+        Returns:
+            Point2D: Crest point [x_z, y_z] with shape [1, 2].
+        """
+        sign = 1.0 if self.surface_type == "upper" else -1.0
+        result = opt.minimize_scalar(
+            lambda x: -sign * self.ordinate_at(x)[0],
+            bounds=(self.eps, 1.0 - self.eps),
+            method="bounded",
+            options={"xatol": 1e-10},
+        )
+        if not result.success:
+            raise RuntimeError(f"Failed to find the PARSEC crest: {result.message}")
+        return self.evaluate_at(result.x)
+
+    @property
+    def crest_curvature(self) -> float:
+        """Return the second derivative at the crest (PARSEC's k_z).
+
+        At the crest y' = 0, so y'' equals the curvature there.
+
+        Math:
+            k_z = y''(x_z)
+
+        Args:
+            None.
+
+        Returns:
+            float: Second derivative y'' at the crest.
+        """
+        return float(self.second_deriv_at(self.crest[0, 0])[0])
+
+    @property
+    def parameters(self) -> np.ndarray:
+        """Return the six PARSEC parameters of this surface.
+
+        Same order as `TorchPARSECCurve.parameters`.
+
+        Math:
+            p = [r_le, x_z, y_z, k_z, y_te, dy_te]
+
+        Args:
+            None.
+
+        Returns:
+            np.ndarray: Parameter vector with shape [6].
+        """
+        return np.array([
+            self.leading_edge_radius,
+            self.crest[0, 0],
+            self.crest[0, 1],
+            self.crest_curvature,
+            float(self.ordinate_at(1.0)[0]),
+            float(self.first_deriv_at(1.0)[0]),
+        ])
+
+    first_derivative_at = first_deriv_at
+    second_derivative_at = second_deriv_at
+
+
 class CSTAirfoilSurface:
-    """Wrap upper and lower CST curves as one perimeter-parameterized surface.
+    """Wrap upper and lower explicit curves as one perimeter-parameterized surface.
 
     This adapter keeps compatibility with older APIs that expect a single
     parametric airfoil curve while the underlying representation uses two
-    single-valued functions y_u(x) and y_l(x).
+    single-valued functions y_u(x) and y_l(x). Any `ExplicitCurve` works (CST,
+    Kulfan, PARSEC); coefficient arrays are read as plain CST coefficients.
 
     Math:
         x(u) = |1 - 2u|, u in [0, 1]
         y(u) = y_u(x(u)) for u <= 0.5, else y_l(x(u))
 
     Args:
-        upper_surface (CSTCurve | np.ndarray): Upper curve or its coefficients.
-        lower_surface (CSTCurve | np.ndarray): Lower curve or its coefficients.
+        upper_surface (ExplicitCurve | np.ndarray): Upper curve or its CST
+            coefficients.
+        lower_surface (ExplicitCurve | np.ndarray): Lower curve or its CST
+            coefficients.
 
     Returns:
         None: Class is initialized in place.
@@ -2659,10 +1993,10 @@ class CSTAirfoilSurface:
 
     def __init__(
         self,
-        upper_surface: CSTCurve | np.ndarray,
-        lower_surface: CSTCurve | np.ndarray,
+        upper_surface: ExplicitCurve | np.ndarray,
+        lower_surface: ExplicitCurve | np.ndarray,
     ):
-        """Initialize a perimeter wrapper around upper/lower CST curves.
+        """Initialize a perimeter wrapper around upper/lower explicit curves.
 
         If coefficient arrays are provided, they are converted to `CSTCurve`
         instances with default class exponents.
@@ -2672,20 +2006,22 @@ class CSTAirfoilSurface:
             lower_part = CSTCurve(lower_surface) if needed
 
         Args:
-            upper_surface (CSTCurve | np.ndarray): Upper curve or coefficients.
-            lower_surface (CSTCurve | np.ndarray): Lower curve or coefficients.
+            upper_surface (ExplicitCurve | np.ndarray): Upper curve or CST
+                coefficients.
+            lower_surface (ExplicitCurve | np.ndarray): Lower curve or CST
+                coefficients.
 
         Returns:
             None: Attributes are stored on the instance.
         """
         self.upper_part = (
             upper_surface
-            if isinstance(upper_surface, CSTCurve)
+            if isinstance(upper_surface, ExplicitCurve)
             else CSTCurve(upper_surface)
         )
         self.lower_part = (
             lower_surface
-            if isinstance(lower_surface, CSTCurve)
+            if isinstance(lower_surface, ExplicitCurve)
             else CSTCurve(lower_surface)
         )
 

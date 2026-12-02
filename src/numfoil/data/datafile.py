@@ -3,7 +3,7 @@ import numpy as np
 from typing import Tuple
 import scipy.interpolate as si
 import scipy.optimize as opt
-from ..geometry.spline import BSpline2D, SplevCBezier
+from ..geometry.spline import BSpline2D
 from ..geometry.geom2d import Point2D, Geom2D
 import os
 from tqdm import tqdm

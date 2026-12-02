@@ -14,8 +14,9 @@ def equality_constrained_lstsq(
     With the QR decomposition of G^T, every c with G c = h is written as
     c = c_p + Z w, where G c_p = h and the columns of Z span the null space of
     G (G Z = 0). The constrained problem then becomes a plain least-squares
-    problem in w. Used by the constrained thickness repair
-    (`TorchKulfanAirfoil.least_squares_without_crossing`).
+    problem in w. Used by the PARSEC fit (`PARSECAirfoil.fit`: shared
+    leading-edge radius and trailing-edge ordinates) and by the constrained
+    thickness repair (`TorchKulfanAirfoil.least_squares_without_crossing`).
 
     Math:
         c* = argmin_c ||M c - y||_2  subject to  G c = h
