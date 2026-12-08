@@ -90,6 +90,25 @@ class Curve(ABC):
         curvature = self.curvature_at(x)
         return np.where(curvature != 0, 1 / curvature, np.inf)
 
+    @property
+    def leading_edge_radius(self) -> float:
+        """Return the radius of curvature at the start of the curve (parameter 0).
+
+        For an airfoil surface, which runs from the leading edge, this is its
+        nose radius. A parametric curve (B-spline, Bezier) has a finite
+        curvature at u = 0, so it is evaluated exactly there. An explicit curve
+        y(x) with a round nose has an infinite slope at x = 0, where the
+        curvature formula gives inf/inf; `CSTCurve` and `PARSECCurve` give the
+        limit in closed form instead.
+
+        Math:
+            r_le = 1 / |kappa(0)|
+
+        Returns:
+            float: Nose radius (inf for zero curvature).
+        """
+        return float(np.abs(np.asarray(self.radius_at(0.0)).reshape(-1)[0]))
+
     def distance_to(self, points: np.ndarray, n_points: int = 2001) -> np.ndarray:
         """Shortest distance from each point to the curve.
 
@@ -589,15 +608,19 @@ class Bezier(ParametricCurve):
         return u
 
     @classmethod
-    def _least_squares_y(
+    def _least_squares_system(
         cls,
         points: np.ndarray,
         control_point_x: np.ndarray,
         fixed_y: dict[int, float] | None,
         smoothing: float,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Solve the damped linear least-squares problem of `fit` for fixed
-        control-point x.
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """The damped linear least-squares system of `fit` for fixed
+        control-point x, with the fixed y-values moved to the right-hand side.
+
+        Separate from the solve (`_least_squares_y`) so that
+        `BezierAirfoil.fit` can couple the systems of both surfaces
+        (``shared_leading_edge_radius``).
 
         Args:
             points (np.ndarray): Data points [N, 2].
@@ -607,8 +630,10 @@ class Bezier(ParametricCurve):
             smoothing (float): Weight of the second-difference penalty.
 
         Returns:
-            tuple: (y-values of all control points [n + 1], weighted residuals
-                of the system: N data rows, then n - 1 penalty rows).
+            tuple: (system of the free y-values [N + n - 1, F], right-hand
+                side [N + n - 1], mask of the free control points [n + 1],
+                y-values of all control points with the fixed ones filled in
+                [n + 1]).
         """
         degree = len(control_point_x) - 1
         u = cls(np.column_stack([control_point_x, np.zeros(degree + 1)])).parameter_at_x(points[:, 0])
@@ -625,8 +650,33 @@ class Bezier(ParametricCurve):
             y_control[index] = value
             free[index] = False
         rhs = target - system[:, ~free] @ y_control[~free]
-        y_control[free] = np.linalg.lstsq(system[:, free], rhs, rcond=None)[0]
-        return y_control, system[:, free] @ y_control[free] - rhs
+        return system[:, free], rhs, free, y_control
+
+    @classmethod
+    def _least_squares_y(
+        cls,
+        points: np.ndarray,
+        control_point_x: np.ndarray,
+        fixed_y: dict[int, float] | None,
+        smoothing: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Solve the damped linear least-squares problem of `fit` for fixed
+        control-point x (`_least_squares_system`).
+
+        Args:
+            points (np.ndarray): Data points [N, 2].
+            control_point_x (np.ndarray): x-values of the control points
+                [n + 1], non-decreasing.
+            fixed_y (dict[int, float] | None): Fixed y-values {index: y}.
+            smoothing (float): Weight of the second-difference penalty.
+
+        Returns:
+            tuple: (y-values of all control points [n + 1], weighted residuals
+                of the system: N data rows, then n - 1 penalty rows).
+        """
+        system, rhs, free, y_control = cls._least_squares_system(points, control_point_x, fixed_y, smoothing)
+        y_control[free] = np.linalg.lstsq(system, rhs, rcond=None)[0]
+        return y_control, system @ y_control[free] - rhs
 
     @classmethod
     def fit(
@@ -941,7 +991,7 @@ class ExplicitCurve(Curve):
 
 
 class CSTCurve(ExplicitCurve):
-    """Represent a single Class-Shape Transformation (CST) curve with NumPy.
+    r"""Represent a single Class-Shape Transformation (CST) curve with NumPy.
 
     This class models a one-dimensional surface ordinate function y(x) on the
     normalized chord interval x in [0, 1]. Stores one coefficient vector per
@@ -1078,6 +1128,32 @@ class CSTCurve(ExplicitCurve):
             int: Polynomial degree.
         """
         return self.degree
+
+    @property
+    def leading_edge_radius(self) -> float:
+        """Return the nose radius of the curve (at x = 0), in closed form.
+
+        Near the leading edge a CST curve behaves like y ~ a_0 x^{n1}, since
+        S(0) = a_0; the trailing-edge term (and Kulfan's leading-edge term in
+        `KulfanModifiedCST`) grows like x, so it does not change the nose. For
+        the round nose of n1 = 1/2 this is the parabola x = y^2 / a_0^2, with
+        radius a_0^2 / 2. The curvature formula cannot be evaluated at x = 0
+        itself (the slope is infinite there), and near it is accurate only to
+        ~sqrt(x): about 1e-4 at x = 1e-8.
+
+        Math:
+            n1 = 1/2:  r_le = a_0^2 / 2
+            n1 < 1/2:  r_le = inf (flat nose),   n1 > 1/2:  r_le = 0 (sharp nose)
+
+        Args:
+            None.
+
+        Returns:
+            float: Nose radius.
+        """
+        if self.n1 == 0.5:
+            return 0.5 * float(self.coefficients[0]) ** 2
+        return np.inf if self.n1 < 0.5 else 0.0
 
     @property
     def fitted_points(self) -> np.ndarray | None:
@@ -1501,14 +1577,16 @@ class KulfanModifiedCST(CSTCurve):
         self.leading_edge_weight = le
         self.trailing_edge_thickness = abs(te)
 
-        inferred = self.infer_surface_type()
+        # a first coefficient of zero (no nose term, e.g. the camber line of a
+        # symmetric airfoil) fits either surface type
+        inferred = self.infer_surface_type() if surface_type is None or self.coefficients[0] != 0.0 else None
         if surface_type is None:
             self.surface_type = inferred
         else:
             st = str(surface_type).lower()
             if st not in ("upper", "lower"):
                 raise ValueError("surface_type must be 'upper' or 'lower'")
-            if st != inferred:
+            if inferred is not None and st != inferred:
                 raise ValueError(
                     f"Provided surface_type '{st}' does not match inferred type '{inferred}'"
                 )
@@ -1898,8 +1976,8 @@ class PARSECCurve(ExplicitCurve):
     parameters of the surface: leading-edge radius, crest location, crest
     curvature, trailing-edge ordinate and trailing-edge slope. The curve stores
     the coefficients, which keeps evaluation and least-squares fitting linear;
-    the parameters are derived from them. Same polynomial as the torch
-    `numfoil.torch.curve.TorchPARSECCurve`.
+    the parameters are derived from them. The torch version is
+    `numfoil.torch.curve.PARSECCurve` (same polynomial and parameters).
 
     The powers are n/2 (1/2, 1, ..., 3), a variant of Sobieczky's original
     n - 1/2 (1/2, 3/2, ..., 11/2). Both have the x^{1/2} term for the round
@@ -1953,7 +2031,7 @@ class PARSECCurve(ExplicitCurve):
 
         The leading-edge radius fixes a_1; the other five conditions give a
         linear 5x5 system for a_2..a_6 (NumPy version of
-        `TorchPARSECCurve._compute_coefficients`).
+        `numfoil.torch.curve.PARSECCurve.from_parameters`).
 
         Math:
             a_1 = s * sqrt(2 r_le),  s = +1 (upper), -1 (lower)
@@ -2140,7 +2218,7 @@ class PARSECCurve(ExplicitCurve):
     def parameters(self) -> np.ndarray:
         """Return the six PARSEC parameters of this surface.
 
-        Same order as `TorchPARSECCurve.parameters`.
+        Same order as `numfoil.torch.curve.PARSECCurve.parameters`.
 
         Math:
             p = [r_le, x_z, y_z, k_z, y_te, dy_te]

@@ -251,7 +251,10 @@ class AirfoilBase(ABC):
         """Returns the curve object for the camber line of the airfoil.
 
         The camber line is a B-spline through the midpoints of the upper and
-        lower surface at 200 cosine-spaced x.
+        lower surface at 200 cosine-spaced x. This is the fallback for
+        parameterizations without an exact camber curve (B-spline, Bezier with
+        free control-point x); CST, Kulfan, PARSEC and Bezier with shared
+        control-point x override it with the exact curve of their own family.
 
         Returns:
             ParametricCurve : The camber line object of the airfoil.
@@ -269,7 +272,11 @@ class AirfoilBase(ABC):
         """Returns the thickness distribution of the airfoil.
 
         The thickness distribution is a B-spline through the distance between
-        the upper and lower surface at 200 cosine-spaced x.
+        the upper and lower surface at 200 cosine-spaced x. This is the
+        fallback for parameterizations without an exact thickness curve
+        (B-spline, Bezier with free control-point x); CST, Kulfan, PARSEC and
+        Bezier with shared control-point x override it with the exact curve of
+        their own family.
 
         Returns:
             ParametricCurve : The thickness distribution object of the airfoil.
@@ -358,9 +365,14 @@ class AirfoilBase(ABC):
         return si.PchipInterpolator(x, y, extrapolate=True)
 
     @cached_property
-    def camber_line_at(self) -> si.PchipInterpolator:
+    def camber_line_at(self) -> si.PchipInterpolator | ExplicitCurve:
         """Callable interpolator for the camber line.
         Returns camber line ordinates at ``x``.
+
+        An explicit camber curve (y(x): CST, Kulfan, PARSEC) is returned
+        itself, it evaluates the ordinates exactly. For a parametric curve
+        (B-spline, Bezier) the ordinates are interpolated between 200 points
+        on the curve, as for the surfaces (`upper_surface_at`).
 
         Usage:
             `obj.camber_line_at(x: Union[float, np.ndarray]) -> np.ndarray`
@@ -371,8 +383,10 @@ class AirfoilBase(ABC):
         Returns:
             float, np.ndarray: camber line y ordinate at x. (interpolator results)
         """
+        if isinstance(self.camber_line, ExplicitCurve):
+            return self.camber_line
         points = self.camber_line.evaluate_at(
-            cosine_spacing(0, 1, num=100)
+            cosine_spacing(0, 1, num=200)  # formerly 100 points
         )
         x, y = points[points[:, 0] == np.maximum.accumulate(points[:, 0])].T
         assert np.all(np.diff(x) > 0)
@@ -427,7 +441,8 @@ class AirfoilBase(ABC):
         if not result.success:
             print(result)
             raise RuntimeError("Failed to find upper crest.")
-        return self.thickness_distribution.evaluate_at(result.x[0])
+        # [x, t]; reshape: an explicit curve gives the point as [1, 2]
+        return self.thickness_distribution.evaluate_at(result.x[0]).reshape(-1)
 
     @cached_property
     def max_camber(self) -> Tuple[float, float]:
@@ -444,7 +459,8 @@ class AirfoilBase(ABC):
             print(result)
             # raise RuntimeError("Failed to find max camber.")
             warning("Failed to find max camber.")
-        return self.camber_line.evaluate_at(result.x[0])
+        # [x, c]; reshape: an explicit curve gives the point as [1, 2]
+        return self.camber_line.evaluate_at(result.x[0]).reshape(-1)
 
     @cached_property
     def area(self) -> float:
@@ -469,18 +485,26 @@ class AirfoilBase(ABC):
     def leading_edge_radius(self) -> float:
         """Returns the leading edge radius of the airfoil.
 
-        Estimated from the curvature of the upper and lower surface just behind
-        the leading edge (curve parameter 1e-8): the inverse of their mean
-        magnitude. For a round nose both curvatures approach 1 / r_le.
+        The inverse of the mean nose curvature of the upper and lower surface,
+        from their exact nose radii (`Curve.leading_edge_radius`: closed form
+        for CST, Kulfan and PARSEC, the curvature at u = 0 for B-spline and
+        Bezier). When both surfaces have the same nose radius (PARSEC) this is
+        that radius. When they differ, as in most CST, Kulfan, Bezier and
+        B-spline fits, the curvature jumps at the nose and this is the
+        harmonic mean of the two; they are ``upper_surface.leading_edge_radius``
+        and ``lower_surface.leading_edge_radius``.
+
+        (Formerly estimated from the curvature at curve parameter 1e-8, which
+        for a round explicit nose is off by up to ~3e-4.)
 
         Math:
-            r_le ~ 1 / (0.5 * (|kappa_u| + |kappa_l|))
+            r_le = 1 / (0.5 * (1 / r_u + 1 / r_l))
 
         Returns:
             float: Leading edge radius (inf for zero curvature).
         """
         kappa = 0.5 * sum(
-            abs(float(np.asarray(curve.curvature_at(1e-8)).reshape(-1)[0]))
+            1.0 / curve.leading_edge_radius if curve.leading_edge_radius > 0 else np.inf
             for curve in (self.upper_surface, self.lower_surface)
         )
         return np.inf if kappa < EPS else 1.0 / kappa
@@ -1052,6 +1076,7 @@ class BezierAirfoil(AirfoilBase):
         free_x: bool = False,
         name: str = "",
         description: str = "",
+        shared_leading_edge_radius: bool = False,
     ) -> "BezierAirfoil":
         """Fits a Bezier curve to each surface by least squares (`Bezier.fit`).
 
@@ -1122,6 +1147,12 @@ class BezierAirfoil(AirfoilBase):
                 Name of the airfoil.
             description (str):
                 Description of the airfoil. (Any additional text)
+            shared_leading_edge_radius (bool):
+                Tie the control points next to the leading edge,
+                Y_l,1 = -Y_u,1. Both surfaces share the control-point x, so
+                their nose radii n/(n-1) Y_1^2 / X_2 are then equal; the two
+                surfaces are fitted in one system. Not with ``free_x``.
+                Defaults to False.
 
         Raises:
             ValueError: Unknown control point spacing.
@@ -1144,6 +1175,44 @@ class BezierAirfoil(AirfoilBase):
         # the leading edge point, then the spacing: its first value (x = 0)
         # gives the vertical tangent at the leading edge
         control_point_x = np.concatenate([[0.0], spacing])
+
+        if shared_leading_edge_radius:
+            if free_x:
+                raise NotImplementedError("shared_leading_edge_radius is not available with free_x")
+            # Y_l,1 = -Y_u,1: both surfaces in one system, with the Y_l,1 column
+            # folded into the Y_u,1 column (the first free y-value of each side)
+            fixed, systems = [], []
+            for points, sign in ((upper_points, 1.0), (lower_points, -1.0)):
+                points = np.asarray(points, dtype=float)
+                fixed.append({
+                    0: 0.0,
+                    len(control_point_x) - 1:
+                        points[-1, 1] if trailing_edge_thickness is None else sign * trailing_edge_thickness / 2,
+                })
+                systems.append(Bezier._least_squares_system(points, control_point_x, fixed[-1], smoothing))
+            (system_u, rhs_u, free_u, y_u), (system_l, rhs_l, free_l, y_l) = systems
+            n_free = system_u.shape[1]
+            system = np.block([
+                [system_u, np.zeros((system_u.shape[0], n_free))],
+                [np.zeros((system_l.shape[0], n_free)), system_l],
+            ])
+            system[:, 0] -= system[:, n_free]
+            solution = np.linalg.lstsq(np.delete(system, n_free, axis=1), np.concatenate([rhs_u, rhs_l]), rcond=None)[0]
+            solution = np.insert(solution, n_free, -solution[0])
+            y_u[free_u], y_l[free_l] = solution[:n_free], solution[n_free:]
+            # the nose bound, for both sides at once: hold Y_1 at +-0.002
+            # (both fixed, so the sides are independent again)
+            if y_u[1] < 0.002:
+                y_u = Bezier.fit(np.asarray(upper_points, dtype=float), control_point_x,
+                                 fixed_y={**fixed[0], 1: 0.002}, smoothing=smoothing).control_points[:, 1]
+                y_l = Bezier.fit(np.asarray(lower_points, dtype=float), control_point_x,
+                                 fixed_y={**fixed[1], 1: -0.002}, smoothing=smoothing).control_points[:, 1]
+            return cls(
+                Bezier(np.column_stack([control_point_x, y_u])),
+                Bezier(np.column_stack([control_point_x, y_l])),
+                name=name,
+                description=description,
+            )
 
         curves = []
         for points, sign in ((upper_points, 1.0), (lower_points, -1.0)):
@@ -1283,6 +1352,48 @@ class BezierAirfoil(AirfoilBase):
             self.upper_surface.control_points[::-1],
             self.lower_surface.control_points[1:],
         ]).view(Point2D)
+
+    def _shared_control_x(self) -> bool:
+        """Whether both surfaces have the same control-point x (every fit with
+        fixed x): then a point at curve parameter u has the same x on both,
+        and thickness and camber are exact Bezier curves."""
+        upper, lower = np.asarray(self.upper_surface.control_points), np.asarray(self.lower_surface.control_points)
+        return upper.shape == lower.shape and np.array_equal(upper[:, 0], lower[:, 0])
+
+    @cached_property
+    def thickness_distribution(self) -> ParametricCurve:
+        """Returns the thickness distribution: an exact Bezier curve when both
+        surfaces share their control-point x, with the difference of the
+        control-point y. With free control-point x (each surface its own x) it
+        is no Bezier curve; then the B-spline of `AirfoilBase` (~1e-6 off).
+
+        Math:
+            t(u) = sum_i b_{i,n}(u) [X_i, Y_u,i - Y_l,i]
+
+        Returns:
+            ParametricCurve: Thickness curve.
+        """
+        if not self._shared_control_x():
+            return super().thickness_distribution
+        upper, lower = np.asarray(self.upper_surface.control_points), np.asarray(self.lower_surface.control_points)
+        return Bezier(np.column_stack([upper[:, 0], upper[:, 1] - lower[:, 1]]))
+
+    @cached_property
+    def camber_line(self) -> ParametricCurve:
+        """Returns the camber line: an exact Bezier curve with the mean
+        control-point y when both surfaces share their control-point x,
+        otherwise the B-spline of `AirfoilBase`.
+
+        Math:
+            c(u) = sum_i b_{i,n}(u) [X_i, (Y_u,i + Y_l,i) / 2]
+
+        Returns:
+            ParametricCurve: Camber curve.
+        """
+        if not self._shared_control_x():
+            return super().camber_line
+        upper, lower = np.asarray(self.upper_surface.control_points), np.asarray(self.lower_surface.control_points)
+        return Bezier(np.column_stack([upper[:, 0], 0.5 * (upper[:, 1] + lower[:, 1])]))
 
 
 class CSTAirfoil(AirfoilBase):
@@ -1472,6 +1583,7 @@ class CSTAirfoil(AirfoilBase):
         name: str = "",
         description: str = "",
         rcond: Optional[float] = None,
+        shared_leading_edge_radius: bool = False,
     ) -> "CSTAirfoil":
         """Fit the CST coefficients of both surfaces by linear least squares.
 
@@ -1482,10 +1594,17 @@ class CSTAirfoil(AirfoilBase):
         more unknown (``"fit"``). The first coefficients are kept on their own
         side of the chord (a_0,u >= eps, a_0,l <= -eps).
 
+        With ``shared_leading_edge_radius`` the two nose terms are tied,
+        a_l,0 = -a_u,0, so both surfaces get the same leading-edge radius
+        a_0^2 / 2 (`CSTCurve.leading_edge_radius`). This costs some accuracy
+        (UIUC, Kulfan n = 8: median RMS +6%, +40% at the 90th percentile);
+        without it the two radii differ by a median 25%.
+
         Math:
             [M_u  0 ] [a_u]   [y_u - x_u t_te / 2]
             [ 0  M_l] [a_l] = [y_l + x_l t_te / 2]     ("data")
             t_te = max(y_u(1) - y_l(1), 0)
+            shared radius: a_l,0 = -a_u,0  (column a_u,0 becomes M_u,0 - M_l,0)
 
         Args:
             upper_points (np.ndarray): Upper points [N_u, 2], leading edge to
@@ -1498,6 +1617,8 @@ class CSTAirfoil(AirfoilBase):
             name (str): Airfoil short name.
             description (str): Optional textual description.
             rcond (Optional[float]): Least-squares cutoff.
+            shared_leading_edge_radius (bool): Tie the nose terms,
+                a_l,0 = -a_u,0 (one leading-edge radius). Defaults to False.
 
         Returns:
             CSTAirfoil: Fitted airfoil object.
@@ -1520,12 +1641,18 @@ class CSTAirfoil(AirfoilBase):
         ])
         y = np.concatenate([upper_points[:, 1], lower_points[:, 1]])
         te_column = np.concatenate([upper_points[:, 0], -lower_points[:, 0]]) / 2.0
+        if shared_leading_edge_radius:
+            # a_l,0 = -a_u,0: fold the a_l,0 column into the a_u,0 column, copy back after the solve
+            M[:, 0] -= M[:, n_coefficients]
+            M = np.delete(M, n_coefficients, axis=1)
         if trailing_edge_solution == "data":
             te_thickness = max(float(upper_points[-1, 1] - lower_points[-1, 1]), 0.0)
             solution = np.linalg.lstsq(M, y - te_column * te_thickness, rcond=rcond)[0]
         else:
             solution = np.linalg.lstsq(np.column_stack([M, te_column]), y, rcond=rcond)[0]
             te_thickness = max(float(solution[-1]), 0.0)
+        if shared_leading_edge_radius:
+            solution = np.insert(solution, n_coefficients, -solution[0])
 
         eps = np.finfo(float).eps
         upper_coeffs = solution[:n_coefficients]
@@ -1558,6 +1685,47 @@ class CSTAirfoil(AirfoilBase):
         ])
 
     params = parameters
+
+    @cached_property
+    def thickness_distribution(self) -> CSTCurve:
+        """Returns the thickness distribution: an exact CST curve.
+
+        The thickness of two CST surfaces with the same class function is
+        itself a CST curve, with the difference of the coefficients and the
+        trailing-edge thickness as its trailing-edge term. Kulfan's
+        leading-edge term is the same on both surfaces and cancels, so
+        `KulfanAirfoil` uses this too.
+
+        Math:
+            t(x) = C(x) (S_u(x) - S_l(x)) + x (Delta y_te,u - Delta y_te,l)
+                 = C(x) S_{a_u - a_l}(x) + x t_te
+
+        Returns:
+            CSTCurve: Thickness curve.
+        """
+        upper, lower = self.upper_surface, self.lower_surface
+        return CSTCurve(
+            upper.coefficients - lower.coefficients, n1=upper.n1, n2=upper.n2,
+            trailing_edge_offset=upper.trailing_edge_offset - lower.trailing_edge_offset,
+        )
+
+    @cached_property
+    def camber_line(self) -> CSTCurve:
+        """Returns the camber line: an exact CST curve with the mean of the
+        coefficients (its trailing-edge term is zero for the symmetric trailing
+        edge of a CST airfoil).
+
+        Math:
+            c(x) = C(x) S_{(a_u + a_l)/2}(x) + x (Delta y_te,u + Delta y_te,l) / 2
+
+        Returns:
+            CSTCurve: Camber curve.
+        """
+        upper, lower = self.upper_surface, self.lower_surface
+        return CSTCurve(
+            0.5 * (upper.coefficients + lower.coefficients), n1=upper.n1, n2=upper.n2,
+            trailing_edge_offset=0.5 * (upper.trailing_edge_offset + lower.trailing_edge_offset),
+        )
 
     @property
     def batch_size(self) -> int:
@@ -1694,8 +1862,8 @@ class KulfanAirfoil(CSTAirfoil):
     Both surfaces are `KulfanModifiedCST` curves. They add the leading-edge
     modification term to the CST surfaces, with one weight w_le shared by
     both surfaces, and keep the shared trailing-edge thickness of the CST
-    airfoil. This is the single-airfoil (non-batched) counterpart to
-    `TorchKulfanAirfoil`.
+    airfoil. The batched, differentiable torch version is
+    `numfoil.torch.airfoil.KulfanAirfoil` (formerly ``TorchKulfanAirfoil``).
 
     Math:
         y_u(x) = y_cst,u(x) + w_le * x * (1-x)^{n+0.5} + t_te * x / 2
@@ -1983,6 +2151,7 @@ class KulfanAirfoil(CSTAirfoil):
         name: str = "",
         description: str = "",
         rcond: Optional[float] = None,
+        shared_leading_edge_radius: bool = False,
     ) -> "KulfanAirfoil":
         """Jointly fit upper/lower Kulfan-CST surfaces to point clouds.
 
@@ -1990,10 +2159,15 @@ class KulfanAirfoil(CSTAirfoil):
         modifiers. With shared modifiers enabled, a block system is assembled
         for both surfaces.
 
+        With ``shared_leading_edge_radius`` the nose terms are tied,
+        a_l,0 = -a_u,0, so both surfaces get the same leading-edge radius (see
+        `CSTAirfoil.fit`).
+
         Math:
             M theta = y
             theta = [a_u, a_l, w_le, t_te]  (fit mode)
             theta = [a_u, a_l, w_le]         (data TE mode)
+            shared radius: a_l,0 = -a_u,0
 
         Args:
             upper_points (np.ndarray): Upper points [N_u, 2].
@@ -2006,6 +2180,8 @@ class KulfanAirfoil(CSTAirfoil):
             name (str): Airfoil short name.
             description (str): Optional textual description.
             rcond (Optional[float]): Least-squares cutoff.
+            shared_leading_edge_radius (bool): Tie the nose terms,
+                a_l,0 = -a_u,0 (one leading-edge radius). Defaults to False.
 
         Returns:
             KulfanAirfoil: Fitted airfoil object.
@@ -2103,7 +2279,13 @@ class KulfanAirfoil(CSTAirfoil):
 
             M = np.vstack([M_upper, M_lower])
             y = np.concatenate([y_upper_target, y_lower_target])
+            if shared_leading_edge_radius:
+                # a_l,0 = -a_u,0: fold the a_l,0 column into the a_u,0 column, copy back after the solve
+                M[:, 0] -= M[:, n_coefficients]
+                M = np.delete(M, n_coefficients, axis=1)
             solution, *_ = np.linalg.lstsq(M, y, rcond=rcond)
+            if shared_leading_edge_radius:
+                solution = np.insert(solution, n_coefficients, -solution[0])
 
             upper_coeffs = solution[:n_coefficients]
             lower_coeffs = solution[n_coefficients : 2 * n_coefficients]
@@ -2140,20 +2322,34 @@ class KulfanAirfoil(CSTAirfoil):
         # no real reason for this conversion apart from potential compatibility
         # issues, but the curve itself remains the same.
         else:
-            upper_base = CSTCurve.fit(
-                upper_points,
-                num_coefficients=n_coefficients,
-                n1=n1,
-                n2=n2,
-                rcond=rcond,
-            )
-            lower_base = CSTCurve.fit(
-                lower_points,
-                num_coefficients=n_coefficients,
-                n1=n1,
-                n2=n2,
-                rcond=rcond,
-            )
+            if shared_leading_edge_radius:
+                # a_l,0 = -a_u,0 couples the two surfaces: one block system
+                # instead of the two separate CST fits
+                M = np.block([
+                    [Mx_upper, np.zeros((Mx_upper.shape[0], n_coefficients))],
+                    [np.zeros((Mx_lower.shape[0], n_coefficients)), Mx_lower],
+                ])
+                M[:, 0] -= M[:, n_coefficients]
+                M = np.delete(M, n_coefficients, axis=1)
+                solution = np.linalg.lstsq(M, np.concatenate([y_upper, y_lower]), rcond=rcond)[0]
+                solution = np.insert(solution, n_coefficients, -solution[0])
+                upper_base = CSTCurve(solution[:n_coefficients], n1=n1, n2=n2)
+                lower_base = CSTCurve(solution[n_coefficients:], n1=n1, n2=n2)
+            else:
+                upper_base = CSTCurve.fit(
+                    upper_points,
+                    num_coefficients=n_coefficients,
+                    n1=n1,
+                    n2=n2,
+                    rcond=rcond,
+                )
+                lower_base = CSTCurve.fit(
+                    lower_points,
+                    num_coefficients=n_coefficients,
+                    n1=n1,
+                    n2=n2,
+                    rcond=rcond,
+                )
             upper_base.coefficients[0] = max(upper_base.coefficients[0], eps)
             lower_base.coefficients[0] = min(lower_base.coefficients[0], -eps)
 
@@ -2210,6 +2406,29 @@ class KulfanAirfoil(CSTAirfoil):
         )
 
     params = parameters
+
+    @cached_property
+    def camber_line(self) -> KulfanModifiedCST:
+        """Returns the camber line: an exact Kulfan curve.
+
+        Both surfaces carry the same leading-edge term, so the camber line has
+        it as well, with the mean of the coefficients; the trailing-edge terms
+        (+-t_te/2) cancel. (The thickness distribution is the CST curve of
+        `CSTAirfoil`, where the leading-edge terms cancel.)
+
+        Math:
+            c(x) = C(x) S_{(a_u + a_l)/2}(x) + w_le x (1 - x)^{n + 0.5}
+
+        Returns:
+            KulfanModifiedCST: Camber curve (t_te = 0).
+        """
+        upper, lower = self.upper_surface, self.lower_surface
+        coefficients = 0.5 * (upper.coefficients + lower.coefficients)
+        return KulfanModifiedCST(
+            coefficients, leading_edge_weight=upper.leading_edge_weight, trailing_edge_thickness=0.0,
+            # the surface side only sets the sign of the (zero) trailing-edge term
+            surface_type="upper" if coefficients[0] >= 0.0 else "lower", n1=upper.n1, n2=upper.n2,
+        )
 
     def plot(
         self,
@@ -2284,10 +2503,10 @@ class PARSECAirfoil(AirfoilBase):
     radius. The 11 PARSEC parameters (leading-edge radius, crest location and
     curvature of each surface, trailing-edge ordinate, thickness, direction and
     wedge angle) follow from the 12 coefficients, which have one degree of
-    freedom less because |a_1| is shared. Same polynomial as the torch
-    `numfoil.torch.airfoil.TorchPARSECAirfoil`; the trailing-edge wedge angle
-    gamma_te is positive for a normal airfoil here (the torch class still uses
-    the opposite sign).
+    freedom less because |a_1| is shared. The torch version is
+    `numfoil.torch.airfoil.PARSECAirfoil` (same polynomial, parameters and
+    signs); the trailing-edge wedge angle gamma_te is positive for a normal
+    airfoil.
 
     The geometry (surface ordinates, thickness, crests, edges, points) is
     shared with the other parameterizations in `AirfoilBase`; this class adds
@@ -2497,7 +2716,7 @@ class PARSECAirfoil(AirfoilBase):
     def parameters(self) -> np.ndarray:
         """Return the 11 PARSEC parameters, angles in radians.
 
-        Same layout as `TorchPARSECAirfoil.parsec_params`; the wedge angle is
+        Same layout as `numfoil.torch.airfoil.PARSECAirfoil.parameters`; the wedge angle is
         positive for a normal airfoil and equals `trailing_edge_wedge_angle`.
 
         Math:
@@ -2525,6 +2744,32 @@ class PARSECAirfoil(AirfoilBase):
         ])
 
     params = parameters
+
+    @cached_property
+    def thickness_distribution(self) -> PARSECCurve:
+        """Returns the thickness distribution: an exact PARSEC polynomial, with
+        the difference of the coefficients.
+
+        Math:
+            t(x) = sum_j (a_u,j - a_l,j) x^{p_j}
+
+        Returns:
+            PARSECCurve: Thickness curve.
+        """
+        return PARSECCurve(self.upper_surface.coefficients - self.lower_surface.coefficients)
+
+    @cached_property
+    def camber_line(self) -> PARSECCurve:
+        """Returns the camber line: an exact PARSEC polynomial, with the mean
+        of the coefficients (a_1 = 0: the nose radius is shared).
+
+        Math:
+            c(x) = sum_j (a_u,j + a_l,j) / 2 x^{p_j}
+
+        Returns:
+            PARSECCurve: Camber curve.
+        """
+        return PARSECCurve(0.5 * (self.upper_surface.coefficients + self.lower_surface.coefficients))
 
     @cached_property
     def surface(self) -> CSTAirfoilSurface:

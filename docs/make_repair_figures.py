@@ -390,8 +390,8 @@ def crossing_cases() -> None:
 
     i = dataset.index("mh150")
     upper, lower = dataset.repaired_surface_points[0][i], dataset.repaired_surface_points[1][i]
-    # steps 1-8; two files, because find() fails on a one-airfoil dataset (fit drops the batch dimension)
-    plain = gades_dataset(["vr8", "mh150"], repair_negative_thickness=False).find("mh150")
+    # steps 1-8, without the thickness repair of step 9
+    plain = gades_dataset(["mh150"], repair_negative_thickness=False).find("mh150")
     repaired = dataset.find("mh150")
     x = torch.as_tensor(cosine_spacing(0, 1, 2001), dtype=torch.float32)
     for airfoil, filename, title, label in [

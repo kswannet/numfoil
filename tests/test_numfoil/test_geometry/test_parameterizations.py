@@ -181,17 +181,17 @@ def test_parsec_wedge_angle_is_the_shared_wedge_angle():
 
 
 def test_parsec_matches_the_torch_implementation():
+    """Same wedge-angle sign and the same polynomial in both implementations
+    (numfoil.torch, float64); tests/test_numfoil/test_torch/test_parity.py
+    compares them in full."""
     numpy_airfoil = PARSECAirfoil.from_parsec_params(**PARSEC_PARAMS)
-    # TorchPARSECAirfoil still uses the opposite sign for the wedge angle
-    torch_params = dict(PARSEC_PARAMS, gamma_te=-PARSEC_PARAMS["gamma_te"])
     torch_airfoil = TorchPARSECAirfoil.from_parsec_params(
-        **{key: torch.tensor([value], dtype=torch.float64) for key, value in torch_params.items()},
+        **{key: torch.tensor(value, dtype=torch.float64) for key, value in PARSEC_PARAMS.items()},
         device="cpu",
     )
-    y_u, y_l = (y.reshape(-1).double().numpy() for y in torch_airfoil.forward(torch.tensor(X, dtype=torch.float64)))
-    # TorchPARSECAirfoil.from_parsec works in float32
-    np.testing.assert_allclose(numpy_airfoil.upper_surface_at(X), y_u, atol=5e-6)
-    np.testing.assert_allclose(numpy_airfoil.lower_surface_at(X), y_l, atol=5e-6)
+    y_u, y_l = (y.numpy() for y in torch_airfoil.forward(torch.tensor(X, dtype=torch.float64)))
+    np.testing.assert_allclose(numpy_airfoil.upper_surface_at(X), y_u, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(numpy_airfoil.lower_surface_at(X), y_l, rtol=1e-10, atol=1e-12)
 
 
 def test_parsec_fit_shares_the_leading_edge_radius_and_keeps_the_trailing_edge(airfoils):

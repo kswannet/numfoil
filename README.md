@@ -26,6 +26,10 @@ pip install  git+https://github.com/skilkis/numfoil.git
   Bezier fit, compared with plain least squares and the former SLSQP fit.
 - [Thickness repair](docs/thickness_repair_demo.ipynb): the negative-thickness repair
   of the Kulfan fit, old and current approaches compared.
+- `numfoil.torch`: batched, differentiable PyTorch versions of every parameterization,
+  with the same class and method names as `numfoil.geometry` (conventions in the
+  docstring of `numfoil/torch/curve.py`; NumPy parity in
+  `tests/test_numfoil/test_torch/test_parity.py`).
 
 <!-- Un-wrapped URL's below (Mostly for Badges) -->
 [python_badge]: https://img.shields.io/badge/python-3.8-blue.svg

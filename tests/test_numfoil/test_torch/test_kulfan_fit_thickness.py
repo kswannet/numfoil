@@ -71,8 +71,9 @@ def test_least_squares_system_reproduces_fit():
     plain = TorchKulfanAirfoil.fit(upper, lower, device="cpu")
     M, y, te_thickness = TorchKulfanAirfoil._least_squares_system(upper, lower)
     c = torch.linalg.lstsq(M, y).solution[..., 0]
-    torch.testing.assert_close(c[0], plain.parameters[:-1], rtol=0, atol=ATOL)
-    torch.testing.assert_close(te_thickness[0, 0], plain.parameters[-1])
+    # a batch of one airfoil keeps its batch dimension ("batched in, batched out")
+    torch.testing.assert_close(c[0], plain.parameters[0, :-1], rtol=0, atol=ATOL)
+    torch.testing.assert_close(te_thickness[0, 0], plain.parameters[0, -1])
 
 
 def test_thickness_rows_give_the_thickness_of_a_fit():
@@ -169,3 +170,27 @@ def test_least_squares_without_crossing_holds_a_minimum_thickness():
     y = np.concatenate([np.full_like(x, -0.005), np.zeros_like(x)])
     c, _ = TorchKulfanAirfoil.least_squares_without_crossing(M, y, T, np.zeros(len(x)), bound=0.001)
     assert (T @ c).min() >= 0.001 - 1e-10
+
+
+# --- shared leading-edge radius (shared_leading_edge_radius=True) ---
+
+@pytest.mark.parametrize("kwargs", [
+    {"zero_te_wedge": True},
+    {"repair_negative_thickness": True},
+    {"repair_negative_thickness": True, "thickness_repair": "constrained"},
+])
+def test_shared_leading_edge_radius_survives_wedge_and_repair(kwargs):
+    """a_l,0 = -a_u,0 (one nose radius) also with the zero wedge and after
+    both thickness repairs, which refit the crossed airfoil."""
+    upper, lower = _batch(1.1, 0.5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # the repair warning
+        airfoil = TorchKulfanAirfoil.fit(upper, lower, device="cpu", shared_leading_edge_radius=True, **kwargs)
+    coeffs_u = airfoil.upper_surface.coefficients
+    coeffs_l = airfoil.lower_surface.coefficients
+    assert torch.equal(coeffs_l[:, 0], -coeffs_u[:, 0])
+    assert torch.equal(airfoil.upper_surface.leading_edge_radius, airfoil.lower_surface.leading_edge_radius)
+    if kwargs.get("zero_te_wedge"):
+        torch.testing.assert_close(coeffs_u[:, -1], coeffs_l[:, -1])
+    if kwargs.get("repair_negative_thickness"):
+        assert airfoil.thickness_at(X_CHECK).min() >= -1e-7
